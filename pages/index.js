@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/router';
 import { io } from 'socket.io-client';
 import { useAuth } from '../lib/auth-context';
+import Head from 'next/head'
 
 export const metadata = {
   title: 'Свободный чат для общения',
@@ -576,7 +577,7 @@ export default function Home({ theme, setTheme }) {
                     onClick={send}
                     disabled={!isConnected || !text.trim()}
                   >
-                    Отправить
+                    ➤
                   </button>
                 </div>
               </div>

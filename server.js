@@ -29,6 +29,8 @@ app.prepare().then(async () => {
     cors: { origin: '*' },
   });
 
+  global.__io = io; // 👈 ДОБАВИТЬ: доступ к socket.io из API-роутов (Next в том же процессе)
+
   // Middleware для авторизации socket.io
   io.use((socket, next) => {
     const token = socket.handshake.auth.token;

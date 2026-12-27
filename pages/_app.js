@@ -1,20 +1,16 @@
 import { useEffect, useState } from 'react';
 import { AuthProvider } from '../lib/auth-context';
+import UpdateButton from '../components/UpdateButton';
 
 // Безопасная функция для получения темы при первом рендере
 function getInitialTheme() {
-  // if (typeof window !== 'undefined') {
-  //   return localStorage.getItem('chat-theme') || 'dark';
-  // }
   return 'dark';
 }
 
 export default function App({ Component, pageProps }) {
-  // Инициализируем состояние сразу правильным значением
   const [theme, setTheme] = useState(getInitialTheme);
 
   useEffect(() => {
-    // Синхронизируем атрибут при изменении стейта в React
     document.documentElement.setAttribute('data-bs-theme', theme);
     localStorage.setItem('chat-theme', theme);
   }, [theme]);
@@ -22,9 +18,79 @@ export default function App({ Component, pageProps }) {
   return (
     <AuthProvider>
       <Component {...pageProps} theme={theme} setTheme={setTheme} />
+      <UpdateButton />
     </AuthProvider>
   );
 }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+// import { useEffect, useState } from 'react';
+// import { AuthProvider } from '../lib/auth-context';
+// import UpdateButton from '../components/UpdateButton';
+
+// // Безопасная функция для получения темы при первом рендере
+// function getInitialTheme() {
+//   return 'dark';
+// }
+
+// export default function App({ Component, pageProps }) {
+//   const [theme, setTheme] = useState(getInitialTheme);
+
+//   useEffect(() => {
+//     document.documentElement.setAttribute('data-bs-theme', theme);
+//     localStorage.setItem('chat-theme', theme);
+//   }, [theme]);
+
+//   return (
+//     <AuthProvider>
+//       <Component {...pageProps} theme={theme} setTheme={setTheme} />
+//       <UpdateButton />
+//     </AuthProvider>
+//   );
+// }
+
+
+
+
+// import { useEffect, useState } from 'react';
+// import { AuthProvider } from '../lib/auth-context';
+
+// // Безопасная функция для получения темы при первом рендере
+// function getInitialTheme() {
+//   // if (typeof window !== 'undefined') {
+//   //   return localStorage.getItem('chat-theme') || 'dark';
+//   // }
+//   return 'dark';
+// }
+
+// export default function App({ Component, pageProps }) {
+//   // Инициализируем состояние сразу правильным значением
+//   const [theme, setTheme] = useState(getInitialTheme);
+
+//   useEffect(() => {
+//     // Синхронизируем атрибут при изменении стейта в React
+//     document.documentElement.setAttribute('data-bs-theme', theme);
+//     localStorage.setItem('chat-theme', theme);
+//   }, [theme]);
+
+//   return (
+//     <AuthProvider>
+//       <Component {...pageProps} theme={theme} setTheme={setTheme} />
+//     </AuthProvider>
+//   );
+// }
 
 
 
