@@ -1,3 +1,4 @@
+require('dotenv').config(); // 👈 загружаем .env ДО чтения JWT_SECRET
 const { createServer } = require('http');
 const next = require('next');
 const { Server } = require('socket.io');
@@ -186,7 +187,7 @@ app.prepare().then(async () => {
     });
   });
 
-  const PORT = Number(process.env.PORT || 3000);
+  const PORT = Number(process.env.PORT || 3100);
   server.listen(PORT, () => {
     console.log(`> Chat service on http://localhost:${PORT}`);
   });
