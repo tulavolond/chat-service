@@ -1,1943 +1,717 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/router';
+import Head from 'next/head';
 import { io } from 'socket.io-client';
 import { useAuth } from '../lib/auth-context';
-import Head from 'next/head'
 
-export const metadata = {
-  title: 'Свободный чат для общения',
-  description: 'Множество комнат для общения приложение на Next.js',
+const URL_RE = /(https?:\/\/[^\s<>"']+)/i;
+const previewCache = new Map();
+let audioCtx = null;
+
+function blip(kind) {
+  try {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    audioCtx = audioCtx || new AC();
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+    const t = audioCtx.currentTime;
+    const o = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    o.type = 'sine';
+    o.frequency.setValueAtTime(kind === 'in' ? 620 : 880, t);
+    o.frequency.exponentialRampToValueAtTime(kind === 'in' ? 940 : 660, t + 0.12);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(kind === 'in' ? 0.07 : 0.04, t + 0.012);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.22);
+    o.connect(g).connect(audioCtx.destination);
+    o.start(t); o.stop(t + 0.24);
+  } catch (e) {}
+}
+
+const hue = (s) => {
+  let h = 0;
+  for (let i = 0; i < String(s).length; i++) h = (h * 31 + String(s).charCodeAt(i)) % 360;
+  return h;
 };
+const initials = (s) => String(s || '?').replace(/^#/, '').slice(0, 2).toUpperCase();
+const timeOf = (d) => new Date(d).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
+const dayOf = (d) => new Date(d).toLocaleDateString('ru-RU', { day: 'numeric', month: 'long' });
+const token = () => (typeof window === 'undefined' ? '' : localStorage.getItem('token') || '');
+const authGet = (url) => fetch(url, { headers: { Authorization: `Bearer ${token()}` } }).then((r) => (r.ok ? r.json() : Promise.reject(new Error('HTTP ' + r.status))));
+
+function Avatar({ name, size, live }) {
+  const h = hue(name);
+  return (
+    <div className={`t2-avatar${size === 'sm' ? ' sm' : ''}`}
+      style={{ background: `linear-gradient(135deg,hsl(${h} 72% 52%),hsl(${(h + 58) % 360} 78% 44%))` }}>
+      {initials(name)}
+      {live ? <i className="t2-live" /> : null}
+    </div>
+  );
+}
+
+function LinkCard({ url }) {
+  const [data, setData] = useState(previewCache.get(url) || null);
+  useEffect(() => {
+    if (previewCache.has(url)) { setData(previewCache.get(url)); return; }
+    let alive = true;
+    authGet(`/api/link-preview?url=${encodeURIComponent(url)}`)
+      .then((d) => { previewCache.set(url, d); if (alive) setData(d); })
+      .catch(() => { const f = { ok: false }; previewCache.set(url, f); if (alive) setData(f); });
+    return () => { alive = false; };
+  }, [url]);
+  if (!data) return null;
+  let host = url;
+  try { host = new URL(url).hostname.replace(/^www\./, ''); } catch (e) {}
+  if (!data.ok || !data.title) {
+    return (
+      <a className="t2-link" href={url} target="_blank" rel="noreferrer noopener">
+        <div className="t2-link-body"><div className="t2-link-site">{host}</div>
+          <div className="t2-link-title">Открыть ссылку</div></div>
+      </a>
+    );
+  }
+  return (
+    <a className="t2-link" href={url} target="_blank" rel="noreferrer noopener">
+      {data.image ? <img src={data.image} alt="" loading="lazy" onError={(e) => { e.currentTarget.style.display = 'none'; }} /> : null}
+      <div className="t2-link-body">
+        <div className="t2-link-site">{data.siteName || host}</div>
+        <div className="t2-link-title">{data.title}</div>
+        {data.description ? <div className="t2-link-desc">{data.description}</div> : null}
+      </div>
+    </a>
+  );
+}
+
+function RichText({ text }) {
+  const parts = [];
+  let rest = String(text || '');
+  let i = 0;
+  while (rest) {
+    const m = URL_RE.exec(rest);
+    if (!m) { parts.push(rest); break; }
+    if (m.index > 0) parts.push(rest.slice(0, m.index));
+    parts.push(<a key={`l${i++}`} href={m[0]} target="_blank" rel="noreferrer noopener">{m[0]}</a>);
+    rest = rest.slice(m.index + m[0].length);
+  }
+  return <div className="t2-text">{parts}</div>;
+}
+
+async function compressImage(file) {
+  const dataUrl = await new Promise((res, rej) => {
+    const fr = new FileReader();
+    fr.onload = () => res(fr.result);
+    fr.onerror = () => rej(new Error('Не удалось прочитать файл'));
+    fr.readAsDataURL(file);
+  });
+  const img = await new Promise((res, rej) => {
+    const im = new Image();
+    im.onload = () => res(im);
+    im.onerror = () => rej(new Error('Не удалось открыть изображение'));
+    im.src = dataUrl;
+  });
+  const max = 1600;
+  const scale = Math.min(1, max / Math.max(img.width, img.height));
+  const w = Math.max(1, Math.round(img.width * scale));
+  const h = Math.max(1, Math.round(img.height * scale));
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  c.getContext('2d').drawImage(img, 0, 0, w, h);
+  return c.toDataURL('image/jpeg', 0.85);
+}
 
 export default function Home({ theme, setTheme }) {
   const { user, loading, logout } = useAuth();
   const router = useRouter();
 
   const [rooms, setRooms] = useState([]);
+  const [online, setOnline] = useState([]);
   const [currentRoom, setCurrentRoom] = useState('general');
   const [messages, setMessages] = useState([]);
   const [text, setText] = useState('');
-  const [isConnected, setIsConnected] = useState(false);
-  const [newRoomName, setNewRoomName] = useState('');
-  const [showNewRoomInput, setShowNewRoomInput] = useState(false);
-  const [sidebarOpen, setSidebarOpen] = useState(false);
-  const [typingUsers, setTypingUsers] = useState([]);
+  const [pending, setPending] = useState(null);
+  const [connected, setConnected] = useState(false);
+  const [loadingMsgs, setLoadingMsgs] = useState(false);
+  const [filter, setFilter] = useState('all');
+  const [query, setQuery] = useState('');
+  const [results, setResults] = useState(null);
+  const [typing, setTyping] = useState([]);
+  const [sideOpen, setSideOpen] = useState(false);
+  const [drawer, setDrawer] = useState(false);
+  const [picker, setPicker] = useState(false);
+  const [users, setUsers] = useState([]);
+  const [userQuery, setUserQuery] = useState('');
+  const [newRoom, setNewRoom] = useState('');
+  const [roomModal, setRoomModal] = useState(false);
+  const [lightbox, setLightbox] = useState(null);
+  const [toast, setToast] = useState(null);
+  const [editing, setEditing] = useState(null);
+  const [editText, setEditText] = useState('');
+  const [highlight, setHighlight] = useState(null);
+  const [dragging, setDragging] = useState(false);
+  const [sound, setSound] = useState(true);
+  const [uploading, setUploading] = useState(false);
 
   const socketRef = useRef(null);
-  const messagesEndRef = useRef(null);
-  const typingTimeoutRef = useRef(null);
-  const currentRoomRef = useRef(currentRoom); // 🔥 Храним актуальную комнату в ref
+  const endRef = useRef(null);
+  const fileRef = useRef(null);
+  const camRef = useRef(null);
+  const taRef = useRef(null);
+  const typingTimer = useRef(null);
+  const roomRef = useRef(currentRoom);
+  const soundRef = useRef(sound);
+  const undoRef = useRef(null);
 
-  // Синхронизируем ref с state
+  useEffect(() => { roomRef.current = currentRoom; }, [currentRoom]);
+  useEffect(() => { soundRef.current = sound; }, [sound]);
   useEffect(() => {
-    currentRoomRef.current = currentRoom;
-  }, [currentRoom]);
+    const s = localStorage.getItem('chat-sound');
+    if (s === '0') setSound(false);
+  }, []);
+  useEffect(() => { localStorage.setItem('chat-sound', sound ? '1' : '0'); }, [sound]);
+  useEffect(() => { if (!loading && !user) router.push('/login'); }, [user, loading, router]);
 
-  // Редирект если не авторизован
-  useEffect(() => {
-    if (!loading && !user) {
-      router.push('/login');
-    }
-  }, [user, loading, router]);
+  const notify = useCallback((msg, kind, undo) => {
+    setToast({ msg, kind, undo });
+    clearTimeout(undoRef.current);
+    undoRef.current = setTimeout(() => setToast(null), undo ? 7000 : 3200);
+  }, []);
 
-  // Автопрокрутка
-  useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages]);
-
-  // Загрузка списка комнат
-    const loadRooms = async () => {
-    if (!user) {
-      console.log('🚫 loadRooms: user is null');
-      return;
-    }
-    try {
-      const token = localStorage.getItem('token');
-      // console.log('📤 loadRooms: запрос к /api/rooms, token:', token ? 'есть' : 'нет');
-      
-      const res = await fetch('/api/rooms', {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      
-      // console.log('📥 loadRooms: статус ответа:', res.status);
-      
-      const data = await res.json();
-      // console.log('📥 loadRooms: данные:', data);
-      
-      setRooms(data.rooms || []);
-    } catch (e) {
-      console.error('❌ loadRooms error', e);
-    }
-  };
-  // const loadRooms = async () => {
-  //   if (!user) return;
-  //   try {
-  //     const token = localStorage.getItem('token');
-  //     const res = await fetch('/api/rooms', {
-  //       headers: { Authorization: `Bearer ${token}` },
-  //     });
-  //     const data = await res.json();
-  //     setRooms(data.rooms || []);
-  //   } catch (e) {
-  //     console.error('loadRooms error', e);
-  //   }
-  // };
-
-  // Загрузка истории комнаты
-    const loadMessages = async (roomId) => {
-    try {
-      const res = await fetch(`/api/messages?roomId=${roomId}&limit=50`);
-      const data = await res.json();
-      const msgs = data.messages || [];
-      setMessages(msgs);
-
-      // Отмечаем как прочитанное и ЖДЁМ завершения
-      if (msgs.length > 0) {
-        const lastMessageId = msgs[msgs.length - 1].id;
-        await markRoomAsRead(roomId, lastMessageId);
-      }
-    } catch (e) {
-      console.error('loadMessages error', e);
-    }
-  };
-//   const loadMessages = async (roomId) => {
-//     try {
-//       const res = await fetch(`/api/messages?roomId=${roomId}&limit=50`);
-//       const data = await res.json();
-//       setMessages(data.messages || []);
-
-//       if (data.messages && data.messages.length > 0) {
-//         const lastMessageId = data.messages[data.messages.length - 1].id;
-//         markRoomAsRead(roomId, lastMessageId);
-//       }
-//     } catch (e) {
-//       console.error('loadMessages error', e);
-//     }
-//   };
-
-  // Отметить комнату как прочитанную
-  const markRoomAsRead = async (roomId, lastMessageId) => {
+  const loadRooms = useCallback(async () => {
     if (!user) return;
     try {
-      const token = localStorage.getItem('token');
-      await fetch('/api/rooms/read', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({ roomId, lastMessageId }),
-      });
-    } catch (e) {
-      console.error('markRoomAsRead error', e);
-    }
-  };
-  
-    // 🔥 Polling — обновляем список комнат каждые 10 секунд
-  useEffect(() => {
-    if (!user) return;
-
-    const interval = setInterval(() => {
-      loadRooms();
-    }, 10000); // 10 секунд
-
-    return () => clearInterval(interval);
+      const d = await authGet('/api/rooms');
+      setRooms(d.rooms || []);
+      setOnline((d.online || []).map(Number));
+    } catch (e) {}
   }, [user]);
 
-  // Инициализация — загрузка комнат и первого сообщения
-  useEffect(() => {
-    if (user) {
-      loadRooms();
-      loadMessages(currentRoom);
-    }
-  }, [user]); // eslint-disable-line react-hooks/exhaustive-deps
+  const markRead = useCallback(async (roomId, lastId) => {
+    if (!user || !lastId) return;
+    try {
+      await fetch('/api/rooms/read', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token()}` },
+        body: JSON.stringify({ roomId, lastMessageId: lastId }),
+      });
+      setRooms((prev) => prev.map((r) => (r.roomId === roomId ? { ...r, unreadCount: 0 } : r)));
+    } catch (e) {}
+  }, [user]);
 
-  // 🔥 ПОДКЛЮЧЕНИЕ К СОКЕТАМ — БЕЗ currentRoom В ЗАВИСИМОСТЯХ!
+  const loadMessages = useCallback(async (roomId) => {
+    setLoadingMsgs(true);
+    try {
+      const d = await authGet(`/api/messages?roomId=${encodeURIComponent(roomId)}&limit=60`);
+      const list = d.messages || [];
+      setMessages(list);
+      if (list.length) markRead(roomId, list[list.length - 1].id);
+    } catch (e) {
+      setMessages([]);
+      notify('Не удалось загрузить сообщения', 'err');
+    } finally { setLoadingMsgs(false); }
+  }, [markRead, notify]);
+
+  useEffect(() => { if (user) { loadRooms(); loadMessages(currentRoom); } }, [user]); // eslint-disable-line
   useEffect(() => {
     if (!user) return;
+    const t = setInterval(loadRooms, 15000);
+    return () => clearInterval(t);
+  }, [user, loadRooms]);
 
-    const token = localStorage.getItem('token');
-    const socket = io({
-      path: '/socket.io',
-      auth: { token },
-    });
+  useEffect(() => {
+    if (!user) return;
+    const socket = io({ path: '/socket.io', auth: { token: token(), client: 'web' } });
     socketRef.current = socket;
 
-    socket.on('connect', () => {
-      setIsConnected(true);
-      socket.emit('join', currentRoomRef.current);
-    });
-
-    // socket.on('connect', async () => {
-    //   setIsConnected(true);
-      
-    //   // 🔥 Получаем список всех комнат
-    //   const token = localStorage.getItem('token');
-    //   const res = await fetch('/api/rooms', {
-    //     headers: { Authorization: `Bearer ${token}` },
-    //   });
-    //   const data = await res.json();
-    //   const allRoomIds = (data.rooms || []).map((r) => r.roomId);
-      
-    //   // 🔥 Подписываемся на ВСЕ комнаты
-    //   socket.emit('joinAllRooms', allRoomIds);
-    // });
-
-    // socket.on('connect', () => {
-    //   setIsConnected(true);
-    //   socket.emit('join', currentRoomRef.current);
-    // });
-
-    socket.on('disconnect', () => {
-      setIsConnected(false);
-    });
-
-    // События "печатает"
-    socket.on('userTyping', ({ username }) => {
-      setTypingUsers((prev) => {
-        if (!prev.includes(username)) {
-          return [...prev, username];
-        }
-        return prev;
-      });
-    });
-
-    socket.on('userStopTyping', ({ username }) => {
-      setTypingUsers((prev) => prev.filter((u) => u !== username));
-    });
-
-    // 🔥 ГЛАВНАЯ ЛОГИКА СООБЩЕНИЙ — используем currentRoomRef.current
+    socket.on('connect', () => { setConnected(true); socket.emit('join', roomRef.current); });
+    socket.on('disconnect', () => setConnected(false));
+    socket.on('connect_error', (err) => { setConnected(false); console.error('socket connect_error:', err.message); });
+    socket.on('presence', ({ online: ids }) => setOnline((ids || []).map(Number)));
+    socket.on('roomsReady', () => loadRooms());
+    socket.on('error', (e) => notify((e && e.message) || 'Ошибка сокета', 'err'));
 
     socket.on('message', (msg) => {
-      const activeRoom = currentRoomRef.current;
-
-      if (msg.roomId === activeRoom) {
-        setMessages((prev) => {
-          if (prev.some((m) => m.id === msg.id)) return prev;
-          return [...prev, msg];
-        });
-        markRoomAsRead(activeRoom, msg.id);
+      setRooms((prev) => {
+        if (!prev.some((r) => r.roomId === msg.roomId)) { loadRooms(); return prev; }
+        return prev.map((r) => r.roomId === msg.roomId ? {
+          ...r, lastId: msg.id,
+          lastMessage: { ...msg, preview: msg.text || (msg.imageUrl ? '📷 Фото' : '') },
+          unreadCount: msg.roomId === roomRef.current || Number(msg.userId) === Number(user.id)
+            ? 0 : (r.unreadCount || 0) + 1,
+        } : r).sort((a, b) => b.lastId - a.lastId);
+      });
+      if (msg.roomId !== roomRef.current) {
+        if (Number(msg.userId) !== Number(user.id) && soundRef.current) blip('in');
+        return;
       }
-      // 🔥 Убрали loadRooms() — polling сам обновит
+      setMessages((prev) => {
+        const idx = prev.findIndex((m) => m.clientId && m.clientId === msg.clientId);
+        if (idx >= 0) { const copy = prev.slice(); copy[idx] = { ...msg, clientId: msg.clientId }; return copy; }
+        if (prev.some((m) => m.id === msg.id)) return prev;
+        return [...prev, msg];
+      });
+      if (Number(msg.userId) !== Number(user.id)) {
+        if (soundRef.current) blip('in');
+        markRead(msg.roomId, msg.id);
+      }
     });
 
-    // socket.on('message', (msg) => {
-    //   const activeRoom = currentRoomRef.current;
+    socket.on('messageEdited', ({ id, text: t, editedAt }) =>
+      setMessages((prev) => prev.map((m) => (m.id === id ? { ...m, text: t, editedAt } : m))));
+    socket.on('messageDeleted', ({ id }) =>
+      setMessages((prev) => prev.map((m) => (m.id === id ? { ...m, deleted: 1, text: '', imageUrl: null } : m))));
+    socket.on('messageRestored', (msg) =>
+      setMessages((prev) => prev.map((m) => (m.id === msg.id ? { ...msg } : m))));
 
-    //   if (msg.roomId === activeRoom) {
-    //     // Сообщение в ТЕКУЩЕЙ комнате — добавляем
-    //     setMessages((prev) => {
-    //       if (prev.some((m) => m.id === msg.id)) return prev;
-    //       return [...prev, msg];
-    //     });
-    //     markRoomAsRead(activeRoom, msg.id);
-    //   } else {
-    //     // Сообщение в ДРУГОЙ комнате — обновляем счётчики
-    //     loadRooms();
-    //   }
-    // });
+    socket.on('userTyping', ({ roomId, username }) => {
+      if (roomId !== roomRef.current) return;
+      setTyping((p) => (p.includes(username) ? p : [...p, username]));
+    });
+    socket.on('userStopTyping', ({ username }) => setTyping((p) => p.filter((u) => u !== username)));
 
-    // socket.on('message', (msg) => {
-    //   const activeRoom = currentRoomRef.current;
-      
-    //   if (msg.roomId === activeRoom) {
-    //     // Сообщение в ТЕКУЩЕЙ комнате — добавляем и сразу отмечаем как прочитанное
-    //     setMessages((prev) => {
-    //       if (prev.some((m) => m.id === msg.id)) return prev;
-    //       const newMessages = [...prev, msg];
-    //       markRoomAsRead(activeRoom, msg.id);
-    //       return newMessages;
-    //     });
-    //   } else {
-    //     // Сообщение в ДРУГОЙ комнате — обновляем список комнат (счётчик непрочитанных)
-    //     loadRooms();
-    //   }
-    // });
+    return () => { clearTimeout(typingTimer.current); socket.disconnect(); };
+  }, [user]); // eslint-disable-line
 
-    socket.on('error', (e) => console.error('socket error', e));
+  useEffect(() => { endRef.current?.scrollIntoView({ behavior: 'smooth' }); }, [messages, typing.length]);
 
-    return () => {
-      if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
-      socket.disconnect();
+  useEffect(() => {
+    if (query.trim().length < 2) { setResults(null); return; }
+    const t = setTimeout(() => {
+      authGet(`/api/messages?q=${encodeURIComponent(query.trim())}`)
+        .then((d) => setResults(d.messages || []))
+        .catch(() => setResults([]));
+    }, 320);
+    return () => clearTimeout(t);
+  }, [query]);
+
+  useEffect(() => {
+    if (!picker) return;
+    authGet('/api/users').then((d) => setUsers(d.users || [])).catch(() => setUsers([]));
+  }, [picker]);
+
+  useEffect(() => {
+    const onKey = (e) => {
+      if (e.key !== 'Escape') return;
+      if (lightbox) setLightbox(null);
+      else if (picker) setPicker(false);
+      else if (roomModal) setRoomModal(false);
+      else if (drawer) setDrawer(false);
+      else if (editing) setEditing(null);
     };
-  }, [user]); // 🔥 ТОЛЬКО user! Не currentRoom!
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [lightbox, picker, roomModal, drawer, editing]);
 
-  // Переключение комнаты
-
-  const switchRoom = async (roomId) => {
-    if (roomId === currentRoom) return;
-
-    // 🔥 УБРАЛИ leave/join — клиент уже подписан на все комнаты!
-    // if (socketRef.current) {
-    //   socketRef.current.emit('leave', currentRoom);
-    //   socketRef.current.emit('join', roomId);
-    // }
-
+  const openRoom = useCallback(async (roomId) => {
     setCurrentRoom(roomId);
+    setTyping([]);
+    setSideOpen(false);
+    setQuery('');
+    setResults(null);
     setMessages([]);
-    setSidebarOpen(false);
-    setTypingUsers([]);
-
+    socketRef.current?.emit('join', roomId);
     await loadMessages(roomId);
-    // 🔥 loadRooms() убрал — polling сам обновит через 10 сек
-    // Но можно оставить для мгновенного обновления:
-    // await loadRooms();
+  }, [loadMessages]);
+
+  const jumpTo = useCallback(async (roomId, id) => {
+    await openRoom(roomId);
+    setHighlight(id);
+    setTimeout(() => {
+      const el = document.getElementById(`msg-${id}`);
+      if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }, 220);
+    setTimeout(() => setHighlight(null), 2200);
+  }, [openRoom]);
+
+  const startDm = async (peerId) => {
+    try {
+      const r = await fetch('/api/dm', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token()}` },
+        body: JSON.stringify({ peerId }),
+      });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.error || 'Ошибка');
+      setPicker(false);
+      await loadRooms();
+      await openRoom(d.roomId);
+    } catch (e) { notify(e.message, 'err'); }
   };
 
-//     const switchRoom = async (roomId) => {
-//     if (roomId === currentRoom) return;
-
-//     if (socketRef.current) {
-//       socketRef.current.emit('leave', currentRoom);
-//       socketRef.current.emit('join', roomId);
-//     }
-
-//     setCurrentRoom(roomId);
-//     setMessages([]);
-//     setSidebarOpen(false);
-//     setTypingUsers([]);
-
-//     // 🔥 СНАЧАЛА загружаем сообщения и отмечаем как прочитанное
-//     await loadMessages(roomId);
-//     // 🔥 ТОЛЬКО ПОТОМ обновляем список комнат (счётчики уже обнулены в БД)
-//     await loadRooms();
-//   };
-
-
-//   const switchRoom = (roomId) => {
-//     if (roomId === currentRoom) return;
-
-//     if (socketRef.current) {
-//       socketRef.current.emit('leave', currentRoom);
-//       socketRef.current.emit('join', roomId);
-//     }
-
-//     setCurrentRoom(roomId);
-//     setMessages([]);
-//     setSidebarOpen(false);
-//     setTypingUsers([]);
-
-//     loadMessages(roomId);
-//     loadRooms(); // 🔥 Обновляем список комнат после переключения
-//   };
-
-  // Создание комнаты
-
-    const createRoom = async () => {
-    const name = newRoomName.trim().toLowerCase().replace(/\s+/g, '-');
-    if (!name) return;
-    if (!/^[a-z0-9-]+$/.test(name)) {
-      alert('Только латиница, цифры и дефис');
-      return;
-    }
-
-    // Переключаемся на новую комнату
-    await switchRoom(name);
-    setNewRoomName('');
-    setShowNewRoomInput(false);
-
-    // 🔥 Подписываемся на новую комнату
-    if (socketRef.current) {
-      socketRef.current.emit('join', name);
-    }
-  };
-//   const createRoom = () => {
-//     const name = newRoomName.trim().toLowerCase().replace(/\s+/g, '-');
-//     if (!name) return;
-//     if (!/^[a-z0-9-]+$/.test(name)) {
-//       alert('Только латиница, цифры и дефис');
-//       return;
-//     }
-//     switchRoom(name);
-//     setNewRoomName('');
-//     setShowNewRoomInput(false);
-//   };
-
-  // Обработка ввода текста
-  const handleInputChange = (e) => {
-    const newValue = e.target.value;
-    setText(newValue);
-
-    if (!socketRef.current || !newValue.trim()) {
-      if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
-      socketRef.current?.emit('stopTyping', { roomId: currentRoom, username: user.username });
-      return;
-    }
-
-    socketRef.current.emit('typing', { roomId: currentRoom, username: user.username });
-
-    if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
-
-    typingTimeoutRef.current = setTimeout(() => {
-      socketRef.current.emit('stopTyping', { roomId: currentRoom, username: user.username });
-    }, 2000);
+  const createRoom = async () => {
+    const name = newRoom.trim().toLowerCase().replace(/\s+/g, '-');
+    if (!/^[a-z0-9-]{2,32}$/.test(name)) { notify('Только латиница, цифры и дефис (2–32)', 'err'); return; }
+    setRoomModal(false); setNewRoom('');
+    socketRef.current?.emit('join', name);
+    await openRoom(name);
+    await loadRooms();
   };
 
-  // Отправка сообщения
-  const send = () => {
-    if (!text.trim() || !socketRef.current) return;
-    
-    socketRef.current.emit('sendMessage', {
-      roomId: currentRoom,
-      text: text.trim(),
+  const pickImage = async (file) => {
+    if (!file) return;
+    if (!/^image\//.test(file.type)) { notify('Можно отправлять только изображения', 'err'); return; }
+    setUploading(true);
+    try {
+      const dataUrl = await compressImage(file);
+      setPending({ dataUrl, name: file.name || 'фото.jpg' });
+    } catch (e) { notify(e.message, 'err'); }
+    finally { setUploading(false); }
+  };
+
+  const send = async () => {
+    const body = text.trim();
+    if ((!body && !pending) || !socketRef.current || !connected) return;
+    const clientId = `c${Date.now()}${Math.random().toString(16).slice(2, 8)}`;
+    let imageUrl = null;
+
+    if (pending) {
+      setUploading(true);
+      try {
+        const r = await fetch('/api/upload', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token()}` },
+          body: JSON.stringify({ dataUrl: pending.dataUrl }),
+        });
+        const d = await r.json();
+        if (!r.ok) throw new Error(d.error || 'Ошибка загрузки');
+        imageUrl = d.url;
+      } catch (e) {
+        setUploading(false);
+        notify(e.message, 'err');
+        return;
+      }
+      setUploading(false);
+    }
+
+    const optimistic = {
+      id: clientId, clientId, roomId: currentRoom, userId: user.id, username: user.username,
+      text: body || (imageUrl ? '📷 Фото' : ''), imageUrl, deleted: 0, editedAt: null,
+      createdAt: new Date().toISOString(), pending: true,
+    };
+    setMessages((p) => [...p, optimistic]);
+    socketRef.current.emit('sendMessage', { roomId: currentRoom, text: body, imageUrl, clientId });
+    socketRef.current.emit('stopTyping', { roomId: currentRoom });
+    setText(''); setPending(null);
+    if (taRef.current) taRef.current.style.height = 'auto';
+    if (soundRef.current) blip('out');
+    setTimeout(() => {
+      setMessages((p) => p.map((m) => (m.clientId === clientId && m.pending ? { ...m, failed: true, pending: false } : m)));
+    }, 12000);
+  };
+
+  const onType = (e) => {
+    const v = e.target.value;
+    setText(v);
+    e.target.style.height = 'auto';
+    e.target.style.height = Math.min(e.target.scrollHeight, 150) + 'px';
+    if (!socketRef.current) return;
+    if (!v.trim()) { socketRef.current.emit('stopTyping', { roomId: currentRoom }); return; }
+    socketRef.current.emit('typing', { roomId: currentRoom });
+    clearTimeout(typingTimer.current);
+    typingTimer.current = setTimeout(() => socketRef.current?.emit('stopTyping', { roomId: currentRoom }), 1800);
+  };
+
+  const removeMessage = (m) => {
+    setMessages((p) => p.map((x) => (x.id === m.id ? { ...x, deleted: 1, text: '', imageUrl: null } : x)));
+    socketRef.current?.emit('deleteMessage', { id: m.id });
+    notify('Сообщение удалено', null, () => {
+      socketRef.current?.emit('restoreMessage', { id: m.id });
+      setToast(null);
     });
-    
-    setText('');
-    
-    if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
-    socketRef.current.emit('stopTyping', { roomId: currentRoom, username: user.username });
-    setTypingUsers([]);
   };
 
-  const handleKeyDown = (e) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
-      e.preventDefault();
-      send();
-    }
+  const saveEdit = () => {
+    const t = editText.trim();
+    if (!t) return;
+    socketRef.current?.emit('editMessage', { id: editing, text: t });
+    setMessages((p) => p.map((m) => (m.id === editing ? { ...m, text: t, editedAt: new Date().toISOString() } : m)));
+    setEditing(null);
   };
 
-  if (loading || !user) {
-    return (
-      <div className="min-vh-100 d-flex align-items-center justify-content-center">
-        <div className="spinner-border text-primary" role="status">
-          <span className="visually-hidden">Загрузка...</span>
-        </div>
-      </div>
-    );
-  }
+  const visibleRooms = useMemo(() => rooms.filter((r) => {
+    if (filter === 'unread') return r.unreadCount > 0;
+    if (filter === 'dm') return r.type === 'dm';
+    if (filter === 'rooms') return r.type === 'room';
+    return true;
+  }), [rooms, filter]);
+
+  const active = rooms.find((r) => r.roomId === currentRoom);
+  const title = active ? active.title : currentRoom;
+  const peerOnline = active && active.type === 'dm' ? online.includes(Number(active.peer?.id)) : false;
+  const media = useMemo(() => messages.filter((m) => m.imageUrl && !m.deleted), [messages]);
+  const totalUnread = rooms.reduce((s, r) => s + (r.unreadCount || 0), 0);
+
+  if (loading || !user) return <div className="t2-center"><div className="t2-spin" /></div>;
 
   return (
-    <div className="min-vh-100 bg-body d-flex flex-column">
+    <div className="t2-app"
+      onDragOver={(e) => { e.preventDefault(); if (e.dataTransfer?.types?.includes('Files')) setDragging(true); }}
+      onDragLeave={(e) => { if (e.currentTarget === e.target) setDragging(false); }}
+      onDrop={(e) => { e.preventDefault(); setDragging(false); pickImage(e.dataTransfer.files?.[0]); }}>
       <Head>
-        {/* Эти настройки будут работать на ВСЕХ страницах по умолчанию */}
-        <title>Чат сообщества</title>
-        <meta name="description" content="Здесь можно обмениваться сообщениями и создавать комнаты" />
+        <title>{totalUnread ? `(${totalUnread}) ` : ''}Chat T2020</title>
+        <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
         <link rel="icon" href="/favicon.ico" />
       </Head>
-      <nav className="navbar navbar-dark bg-primary shadow-sm">
-        <div className="container-fluid">
-          <button
-            className="btn btn-link d-lg-none p-0 me-2"
-            onClick={() => setSidebarOpen(!sidebarOpen)}
-          >
-            ☰
-          </button>
-          <span className="navbar-brand mb-0 h1">💬 Chat</span>
-          <div className="d-flex align-items-center gap-3">
-            <span className="navbar-text">👤 {user.username}</span>
-            <span className={`badge ${isConnected ? 'bg-success' : 'bg-danger'}`}>
-              {isConnected ? 'Online' : 'Offline'}
-            </span>
-            <div className="form-check form-switch">
-              <input
-                className="form-check-input"
-                type="checkbox"
-                id="themeSwitch"
-                checked={theme === 'dark'}
-                onChange={(e) => setTheme(e.target.checked ? 'dark' : 'light')}
-              />
-              <label className="form-check-label" htmlFor="themeSwitch">
-                {theme === 'dark' ? '🌙' : '☀️'}
-              </label>
+      <div className="t2-bg" /><div className="t2-grain" />
+
+      <header className="t2-top">
+        <div className="t2-logo"><i>💬</i><span>Chat T2020</span></div>
+        <span className={`t2-pill ${connected ? 'on' : 'off'}`}><i className="t2-dot" />{connected ? 'Online' : 'Offline'}</span>
+        <div className="t2-spacer" />
+        <button className="t2-pill" onClick={() => setSound((s) => !s)} title="Звук сообщений">
+          {sound ? '🔊 Звук' : '🔇 Тихо'}
+        </button>
+        <button className="t2-pill" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}>
+          {theme === 'dark' ? '🌙' : '☀️'}
+        </button>
+        <div className="t2-me"><Avatar name={user.username} size="sm" live /><span>{user.username}</span></div>
+        <button className="t2-pill" onClick={logout}>Выйти</button>
+      </header>
+
+      <div className="t2-body">
+        <aside className={`t2-side${sideOpen ? ' open' : ''}`}>
+          <div className="t2-search">
+            <div className="t2-field">
+              <span>🔍</span>
+              <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Поиск по сообщениям…" />
+              {query ? <button onClick={() => setQuery('')} title="Очистить">✕</button> : null}
             </div>
-            <button className="btn btn-outline-light btn-sm" onClick={logout}>
-              Выйти
-            </button>
           </div>
-        </div>
-      </nav>
+          <div className="t2-chips">
+            {[['all', 'Все'], ['unread', 'Непрочитанные'], ['dm', 'Личные'], ['rooms', 'Комнаты']].map(([k, l]) => (
+              <button key={k} className={`t2-chip${filter === k ? ' active' : ''}`} onClick={() => setFilter(k)}>{l}</button>
+            ))}
+          </div>
+          <div className="t2-newbtns">
+            <button className="t2-btn primary" onClick={() => setPicker(true)}>＋ Диалог</button>
+            <button className="t2-btn" onClick={() => setRoomModal(true)}>＃ Комната</button>
+          </div>
 
-      <div className="container-fluid flex-grow-1 py-3">
-        <div className="row g-3">
-          <div className={`col-lg-3 ${sidebarOpen ? 'd-block' : 'd-none d-lg-block'}`}>
-            <div className="card shadow-sm sticky-top" style={{ top: '1rem' }}>
-              <div className="card-header d-flex justify-content-between align-items-center">
-                <h6 className="mb-0">Комнаты</h6>
-                <button
-                  className="btn btn-sm btn-primary"
-                  onClick={() => setShowNewRoomInput(!showNewRoomInput)}
-                  title="Создать комнату"
-                >
-                  +
-                </button>
-              </div>
-
-              {showNewRoomInput && (
-                <div className="card-body border-bottom p-2">
-                  <div className="input-group input-group-sm">
-                    <input
-                      type="text"
-                      className="form-control"
-                      placeholder="название-комнаты"
-                      value={newRoomName}
-                      onChange={(e) => setNewRoomName(e.target.value)}
-                      onKeyDown={(e) => e.key === 'Enter' && createRoom()}
-                      autoFocus
-                    />
-                    <button className="btn btn-success" onClick={createRoom}>
-                      ✓
+          <div className="t2-list t2-scroll">
+            {results !== null ? (
+              <>
+                <div className="t2-section">Найдено: {results.length}</div>
+                {results.length === 0 ? <div className="t2-empty">Ничего не найдено.<br />Попробуйте другое слово.</div> :
+                  results.slice().reverse().map((m) => (
+                    <button key={m.id} className="t2-item" onClick={() => jumpTo(m.roomId, m.id)}>
+                      <Avatar name={m.username} size="sm" />
+                      <div className="t2-item-main">
+                        <div className="t2-item-row">
+                          <span className="t2-item-title">{m.username}</span>
+                          <span className="t2-item-time">{timeOf(m.createdAt)}</span>
+                        </div>
+                        <div className="t2-item-sub"><span className="t2-item-prev">#{m.roomId} · {m.text}</span></div>
+                      </div>
                     </button>
-                  </div>
-                </div>
-              )}
-
-              <div
-                className="list-group list-group-flush"
-                style={{ maxHeight: '70vh', overflowY: 'auto' }}
-              >
-                {rooms.map((r) => (
-                  <button
-                    key={r.roomId}
-                    className={`list-group-item list-group-item-action d-flex justify-content-between align-items-center ${
-                      currentRoom == r.roomId ? 'active' : ''
-                    }`}
-                    onClick={() => switchRoom(r.roomId)}
-                  >
-                    <span># {r.roomId}</span>
-                    {r.unreadCount > 0 && currentRoom != r.roomId && (
-                      <span className="badge bg-danger rounded-pill">
-                        {r.unreadCount}
-                      </span>
-                    )}
-                  </button>
-                ))}
-              </div>
-            </div>
-          </div>
-
-          <div className="col-lg-9">
-            <div className="card shadow-sm">
-              <div className="card-header py-3">
-                <h5 className="mb-0 text-primary"># {currentRoom}</h5>
-              </div>
-
-              <div
-                className="card-body bg-body"
-                style={{ height: '60vh', overflowY: 'auto' }}
-              >
-                {messages.length === 0 ? (
-                  <div className="text-center text-muted py-5">
-                    <p className="mb-0">Пока нет сообщений</p>
-                    <small>Напишите первое!</small>
-                  </div>
-                ) : (
-                  messages.map((m) => (
-                    <div
-                      key={m.id}
-                      className={`mb-3 ${m.userId == user.id ? 'text-end' : 'text-start'}`}
-                    >
-                      <div
-                        className={`d-inline-block px-3 py-2 rounded-3 ${
-                          m.userId === user.id ? 'bg-primary' : 'bg-body border'
-                        }`}
-                        style={{ maxWidth: '70%' }}
-                      >
-                        {m.userId !== user.id && (
-                          <small className="d-block text-primary mb-1 fw-bold">
-                            {m.username}
-                          </small>
-                        )}
-                        <p className="mb-1">{m.text}</p>
-                        <small
-                          className={m.userId === user.id ? 'text-white-50' : 'text-muted'}
-                        >
-                          {new Date(m.createdAt).toLocaleTimeString()}
-                        </small>
+                  ))}
+              </>
+            ) : (
+              <>
+                <div className="t2-section">{filter === 'dm' ? 'Личные диалоги' : filter === 'rooms' ? 'Комнаты' : 'Диалоги и комнаты'}</div>
+                {visibleRooms.length === 0 ? (
+                  <div className="t2-empty">Здесь пока пусто.<br />Начните личный диалог кнопкой «＋ Диалог».</div>
+                ) : visibleRooms.map((r) => (
+                  <button key={r.roomId} className={`t2-item${r.roomId === currentRoom ? ' active' : ''}`} onClick={() => openRoom(r.roomId)}>
+                    <Avatar name={r.title} live={r.type === 'dm' && online.includes(Number(r.peer?.id))} />
+                    <div className="t2-item-main">
+                      <div className="t2-item-row">
+                        <span className="t2-item-title">{r.type === 'dm' ? '' : '# '}{r.title}</span>
+                        <span className="t2-item-time">{r.lastMessage ? timeOf(r.lastMessage.createdAt) : ''}</span>
+                      </div>
+                      <div className="t2-item-sub">
+                        <span className="t2-item-prev">{r.lastMessage ? r.lastMessage.preview : 'Нет сообщений'}</span>
+                        {r.unreadCount > 0 ? <span className="t2-badge">{r.unreadCount > 99 ? '99+' : r.unreadCount}</span> : null}
                       </div>
                     </div>
-                  ))
-                )}
-                <div ref={messagesEndRef} />
-              </div>
-
-              {typingUsers.length > 0 && (
-                <div className="px-3 pb-2">
-                  <small className="text-muted fst-italic">
-                    {typingUsers.length === 1 
-                      ? `✍️ ${typingUsers[0]} печатает...` 
-                      : `✍️ Печатают: ${typingUsers.join(', ')}`
-                    }
-                  </small>
-                </div>
-              )}
-
-              <div className="card-footer">
-                <div className="input-group">
-                  <input
-                    type="text"
-                    className="form-control form-control-lg"
-                    placeholder={`Сообщение в #${currentRoom}...`}
-                    value={text}
-                    onChange={handleInputChange}
-                    onKeyDown={handleKeyDown}
-                    disabled={!isConnected}
-                  />
-                  <button
-                    className="btn btn-primary btn-lg px-4"
-                    onClick={send}
-                    disabled={!isConnected || !text.trim()}
-                  >
-                    ➤
                   </button>
-                </div>
+                ))}
+              </>
+            )}
+          </div>
+        </aside>
+
+        <main className="t2-chat">
+          <div className="t2-chead">
+            <button className="t2-iconbtn t2-back" onClick={() => setSideOpen(true)}>☰</button>
+            <Avatar name={title} live={peerOnline} />
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <h2>{active?.type === 'dm' ? '' : '# '}{title}</h2>
+              <div className="t2-sub">
+                {typing.length ? <span className="t2-typing-inline">{typing.join(', ')} печатает…</span>
+                  : active?.type === 'dm' ? (peerOnline ? 'в сети' : 'не в сети')
+                  : 'Общая комната · участников видно по сообщениям'}
               </div>
             </div>
+            <button className="t2-iconbtn" onClick={() => setDrawer((d) => !d)} title="Информация и медиа">ℹ️</button>
+          </div>
+
+          <div className="t2-msgs t2-scroll">
+            {loadingMsgs ? <><div className="t2-skel" /><div className="t2-skel" /><div className="t2-skel" /></> : null}
+            {!loadingMsgs && messages.length === 0 ? (
+              <div className="t2-welcome">
+                <div>
+                  <h1>Начните разговор</h1>
+                  <p>Отправьте сообщение, фото из галереи или снимок с камеры — ссылка автоматически превратится в карточку с заголовком и картинкой.</p>
+                </div>
+              </div>
+            ) : null}
+            {messages.map((m, i) => {
+              const own = Number(m.userId) === Number(user.id);
+              const prev = messages[i - 1];
+              const newDay = !prev || dayOf(prev.createdAt) !== dayOf(m.createdAt);
+              const link = !m.deleted && URL_RE.exec(m.text || '');
+              return (
+                <div key={m.id}>
+                  {newDay ? <div className="t2-day">{dayOf(m.createdAt)}</div> : null}
+                  <div id={`msg-${m.id}`} className={`t2-row${own ? ' own' : ''}${highlight === m.id ? ' hl' : ''}`}>
+                    {!own ? <Avatar name={m.username} size="sm" /> : null}
+                    <div className="t2-bubble">
+                      {!own ? <div className="t2-author">{m.username}</div> : null}
+                      {m.deleted ? <div className="t2-deleted">Сообщение удалено</div> : editing === m.id ? (
+                        <div className="t2-edit">
+                          <textarea value={editText} onChange={(e) => setEditText(e.target.value)} autoFocus />
+                          <div>
+                            <button className="t2-btn primary" onClick={saveEdit}>Сохранить</button>
+                            <button className="t2-btn ghost" onClick={() => setEditing(null)}>Отмена</button>
+                          </div>
+                        </div>
+                      ) : (
+                        <>
+                          {m.imageUrl ? <img className="t2-img" src={m.imageUrl} alt="" loading="lazy" onClick={() => setLightbox(m.imageUrl)} /> : null}
+                          {m.text && m.text !== '📷 Фото' ? <RichText text={m.text} /> : (m.imageUrl ? <div className="t2-text">📷 Фото</div> : null)}
+                          {link ? <LinkCard url={link[0]} /> : null}
+                        </>
+                      )}
+                      <div className="t2-meta">
+                        {m.editedAt && !m.deleted ? <span>изменено</span> : null}
+                        <span>{timeOf(m.createdAt)}</span>
+                        {own ? <span>{m.failed ? '⚠️' : m.pending ? '🕓' : '✓✓'}</span> : null}
+                      </div>
+                    </div>
+                    {own && !m.deleted && !m.pending ? (
+                      <div className="t2-actions">
+                        <button className="t2-act" title="Изменить" onClick={() => { setEditing(m.id); setEditText(m.text === '📷 Фото' ? '' : m.text); }}>✏️</button>
+                        <button className="t2-act" title="Копировать" onClick={() => { navigator.clipboard?.writeText(m.text || ''); notify('Скопировано'); }}>⧉</button>
+                        <button className="t2-act danger" title="Удалить" onClick={() => removeMessage(m)}>🗑</button>
+                      </div>
+                    ) : null}
+                  </div>
+                </div>
+              );
+            })}
+            <div ref={endRef} />
+          </div>
+
+          <div className="t2-typing">
+            {typing.length ? <><b>{typing.join(', ')}</b> печатает<span className="t2-dots"><span /><span /><span /></span></> : null}
+          </div>
+
+          <div className="t2-composer">
+            {pending ? (
+              <div className="t2-attach">
+                <img src={pending.dataUrl} alt="" />
+                <span>{pending.name} · готово к отправке</span>
+                <button className="t2-btn ghost" onClick={() => setPending(null)}>Убрать</button>
+              </div>
+            ) : null}
+            <div className="t2-inputrow">
+              <button className="t2-iconbtn" title="Фото из галереи" onClick={() => fileRef.current?.click()} disabled={uploading}>🖼</button>
+              <button className="t2-iconbtn" title="Снять камерой" onClick={() => camRef.current?.click()} disabled={uploading}>📷</button>
+              <textarea ref={taRef} className="t2-textarea t2-scroll" rows={1} value={text} onChange={onType}
+                onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } }}
+                onPaste={(e) => { const f = [...(e.clipboardData?.files || [])].find((x) => /^image\//.test(x.type)); if (f) { e.preventDefault(); pickImage(f); } }}
+                placeholder={connected ? `Сообщение в ${active?.type === 'dm' ? title : '#' + currentRoom}…` : 'Подключение…'} />
+              <button className="t2-send" onClick={send} disabled={!connected || uploading || (!text.trim() && !pending)} title="Отправить">
+                {uploading ? '…' : '➤'}
+              </button>
+            </div>
+            <input ref={fileRef} type="file" accept="image/*" hidden onChange={(e) => { pickImage(e.target.files?.[0]); e.target.value = ''; }} />
+            <input ref={camRef} type="file" accept="image/*" capture="environment" hidden onChange={(e) => { pickImage(e.target.files?.[0]); e.target.value = ''; }} />
+          </div>
+        </main>
+      </div>
+
+      {drawer ? (
+        <div className="t2-drawer">
+          <header><h3>{active?.type === 'dm' ? 'Диалог' : 'Комната'}</h3>
+            <button className="t2-iconbtn" onClick={() => setDrawer(false)}>✕</button></header>
+          <div className="t2-scroll">
+            <div style={{ display: 'flex', gap: 12, alignItems: 'center', marginBottom: 14 }}>
+              <Avatar name={title} live={peerOnline} />
+              <div><div style={{ fontWeight: 800 }}>{title}</div>
+                <div style={{ fontSize: 12.5, color: 'var(--ink2)' }}>{active?.type === 'dm' ? (peerOnline ? 'в сети' : 'не в сети') : 'общая комната'}</div></div>
+            </div>
+            <div className="t2-kv"><b>Сообщений загружено</b><span>{messages.length}</span></div>
+            <div className="t2-kv"><b>Медиа</b><span>{media.length}</span></div>
+            <div className="t2-kv"><b>В сети сейчас</b><span>{online.length}</span></div>
+            <div className="t2-section">Фотографии</div>
+            {media.length ? <div className="t2-media">{media.map((m) => (
+              <img key={m.id} src={m.imageUrl} alt="" onClick={() => setLightbox(m.imageUrl)} />))}</div>
+              : <div className="t2-empty">Пока нет фото в этом чате.</div>}
           </div>
         </div>
-      </div>
+      ) : null}
+
+      {picker ? (
+        <div className="t2-modal" onClick={(e) => { if (e.target === e.currentTarget) setPicker(false); }}>
+          <div className="t2-card">
+            <header><h3>Новый диалог</h3><button className="t2-iconbtn" onClick={() => setPicker(false)}>✕</button></header>
+            <div style={{ padding: '12px 18px 0' }}>
+              <div className="t2-field"><span>🔍</span>
+                <input autoFocus value={userQuery} onChange={(e) => setUserQuery(e.target.value)} placeholder="Найти пользователя…" /></div>
+            </div>
+            <div className="t2-scroll">
+              {users.filter((u) => u.id !== Number(user.id) && u.username.toLowerCase().includes(userQuery.toLowerCase())).map((u) => (
+                <button key={u.id} className="t2-item" onClick={() => startDm(u.id)}>
+                  <Avatar name={u.username} live={online.includes(Number(u.id))} />
+                  <div className="t2-item-main"><div className="t2-item-title">{u.username}</div>
+                    <div className="t2-item-sub"><span className="t2-item-prev">{online.includes(Number(u.id)) ? 'в сети' : 'не в сети'}</span></div></div>
+                </button>
+              ))}
+              {users.length === 0 ? <div className="t2-empty">Загрузка списка…</div> : null}
+            </div>
+            <footer><button className="t2-btn ghost" onClick={() => setPicker(false)}>Закрыть</button></footer>
+          </div>
+        </div>
+      ) : null}
+
+      {roomModal ? (
+        <div className="t2-modal" onClick={(e) => { if (e.target === e.currentTarget) setRoomModal(false); }}>
+          <div className="t2-card">
+            <header><h3>Новая комната</h3><button className="t2-iconbtn" onClick={() => setRoomModal(false)}>✕</button></header>
+            <div style={{ padding: 18 }}>
+              <div className="t2-field"><span>#</span>
+                <input autoFocus value={newRoom} onChange={(e) => setNewRoom(e.target.value)}
+                  onKeyDown={(e) => { if (e.key === 'Enter') createRoom(); }} placeholder="family-photos" /></div>
+              <p style={{ fontSize: 12.5, color: 'var(--ink2)', lineHeight: 1.6 }}>
+                Латиница, цифры и дефис. Комната открыта всем участникам чата.
+              </p>
+            </div>
+            <footer><button className="t2-btn primary" onClick={createRoom}>Создать</button>
+              <button className="t2-btn ghost" onClick={() => setRoomModal(false)}>Отмена</button></footer>
+          </div>
+        </div>
+      ) : null}
+
+      {lightbox ? (
+        <div className="t2-lightbox" onClick={() => setLightbox(null)}>
+          <div className="t2-lb-bar">
+            <a className="t2-pill" href={lightbox} download onClick={(e) => e.stopPropagation()}>⬇ Скачать</a>
+            <button className="t2-pill" onClick={() => setLightbox(null)}>✕ Закрыть</button>
+          </div>
+          <img src={lightbox} alt="" onClick={(e) => e.stopPropagation()} />
+        </div>
+      ) : null}
+
+      {toast ? (
+        <div className={`t2-toast${toast.kind === 'err' ? ' err' : ''}`}>
+          <span>{toast.msg}</span>
+          {toast.undo ? <button onClick={toast.undo}>Отменить</button> : null}
+        </div>
+      ) : null}
+
+      {dragging ? <div className="t2-drop">Отпустите фото, чтобы прикрепить</div> : null}
     </div>
   );
 }
-
-
-
-
-// import { useEffect, useRef, useState } from 'react';
-// import { useRouter } from 'next/router';
-// import { io } from 'socket.io-client';
-// import { useAuth } from '../lib/auth-context';
-
-// export default function Home({ theme, setTheme }) {
-//   const { user, loading, logout } = useAuth();
-//   const router = useRouter();
-
-//   const [rooms, setRooms] = useState([]);
-//   const [currentRoom, setCurrentRoom] = useState('general');
-//   const [messages, setMessages] = useState([]);
-//   const [text, setText] = useState('');
-//   const [isConnected, setIsConnected] = useState(false);
-//   const [newRoomName, setNewRoomName] = useState('');
-//   const [showNewRoomInput, setShowNewRoomInput] = useState(false);
-//   const [sidebarOpen, setSidebarOpen] = useState(false);
-
-//   // ... существующие useState
-//   const [typingUsers, setTypingUsers] = useState([]); // Кто печатает прямо сейчас
-  
-//   // ... существующие useRef
-//   const typingTimeoutRef = useRef(null); // Таймер для остановки "печатает"
-
-//   const socketRef = useRef(null);
-//   const messagesEndRef = useRef(null);
-
-//   // Редирект если не авторизован
-//   useEffect(() => {
-//     if (!loading && !user) {
-//       router.push('/login');
-//     }
-//   }, [user, loading, router]);
-
-//   // Автопрокрутка
-//   useEffect(() => {
-//     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-//   }, [messages]);
-
-//   // Загрузка списка комнат
-//   const loadRooms = async () => {
-//     if (!user) return;
-//     try {
-//       const token = localStorage.getItem('token');
-//       const res = await fetch('/api/rooms', {
-//         headers: { Authorization: `Bearer ${token}` },
-//       });
-//       const data = await res.json();
-//       setRooms(data.rooms || []);
-//     } catch (e) {
-//       console.error('loadRooms error', e);
-//     }
-//   };
-
-//   // Загрузка истории комнаты
-//   const loadMessages = async (roomId) => {
-//     try {
-//       const res = await fetch(`/api/messages?roomId=${roomId}&limit=50`);
-//       const data = await res.json();
-//       setMessages(data.messages || []);
-
-//       // Отмечаем комнату как прочитанную
-//       if (data.messages && data.messages.length > 0) {
-//         const lastMessageId = data.messages[data.messages.length - 1].id;
-//         markRoomAsRead(roomId, lastMessageId);
-//       }
-//     } catch (e) {
-//       console.error('loadMessages error', e);
-//     }
-//   };
-
-//   // Отметить комнату как прочитанную
-//   const markRoomAsRead = async (roomId, lastMessageId) => {
-//     if (!user) return;
-//     try {
-//       const token = localStorage.getItem('token');
-//       await fetch('/api/rooms/read', {
-//         method: 'POST',
-//         headers: {
-//           'Content-Type': 'application/json',
-//           Authorization: `Bearer ${token}`,
-//         },
-//         body: JSON.stringify({ roomId, lastMessageId }),
-//       });
-//     } catch (e) {
-//       console.error('markRoomAsRead error', e);
-//     }
-//   };
-
-//   // Инициализация
-//   useEffect(() => {
-//     if (user) {
-//       loadRooms();
-//       loadMessages(currentRoom);
-//     }
-//   }, [user]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  
-//   // Обработка ввода текста (с задержкой, чтобы не спамить сервер)
-//   const handleInputChange = (e) => {
-//     const newValue = e.target.value;
-//     setText(newValue);
-
-//     if (!socketRef.current || !newValue.trim()) {
-//       // Если поле очистили, сразу снимаем статус "печатает"
-//       if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
-//       socketRef.current?.emit('stopTyping', { roomId: currentRoom, username: user.username });
-//       return;
-//     }
-
-//     // Отправляем "печатает"
-//     socketRef.current.emit('typing', { roomId: currentRoom, username: user.username });
-
-//     // Сбрасываем предыдущий таймер
-//     if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
-
-//     // Устанавливаем новый таймер: если пользователь не печатает 2 секунды, снимаем статус
-//     typingTimeoutRef.current = setTimeout(() => {
-//       socketRef.current.emit('stopTyping', { roomId: currentRoom, username: user.username });
-//     }, 2000);
-//   };
-
-
-//   // Подключение к сокетам
-//   useEffect(() => {
-//     if (!user) return;
-
-//     const token = localStorage.getItem('token');
-//     const socket = io({
-//       path: '/socket.io',
-//       auth: { token },
-//     });
-//     socketRef.current = socket;
-
-//     socket.on('connect', () => {
-//       setIsConnected(true);
-//       socket.emit('join', currentRoom);
-//     });
-
-//     socket.on('disconnect', () => {
-//       setIsConnected(false);
-//     });
-
-//     // --- НОВЫЕ СОБЫТИЯ ДЛЯ "ПЕЧАТАЕТ" ---
-//     socket.on('userTyping', ({ username }) => {
-//       setTypingUsers((prev) => {
-//         if (!prev.includes(username)) {
-//           return [...prev, username];
-//         }
-//         return prev;
-//       });
-//     });
-
-//     socket.on('userStopTyping', ({ username }) => {
-//       setTypingUsers((prev) => prev.filter((u) => u !== username));
-//     });
-//     // -------------------------------------
-
-//     socket.on('message', (msg) => {
-//       if (msg.roomId === currentRoom) {
-//         setMessages((prev) => {
-//           if (prev.some((m) => m.id === msg.id)) return prev;
-//           const newMessages = [...prev, msg];
-//           markRoomAsRead(currentRoom, msg.id);
-//           return newMessages;
-//         });
-//       } else {
-//         loadRooms();
-//       }
-//     });
-
-//     socket.on('error', (e) => console.error('socket error', e));
-
-//     return () => {
-//       // Очистка таймера при размонтировании
-//       if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
-//       socket.disconnect();
-//     };
-//   }, [user, currentRoom]); 
-
-// //   useEffect(() => {
-// //     if (!user) return;
-
-// //     const token = localStorage.getItem('token');
-// //     const socket = io({
-// //       path: '/socket.io',
-// //       auth: { token },
-// //     });
-// //     socketRef.current = socket;
-
-// //     socket.on('connect', () => {
-// //       setIsConnected(true);
-// //       socket.emit('join', currentRoom);
-// //     });
-
-// //     socket.on('disconnect', () => {
-// //       setIsConnected(false);
-// //     });
-
-// //     socket.on('message', (msg) => {
-// //       if (msg.roomId === currentRoom) {
-// //         setMessages((prev) => {
-// //           if (prev.some((m) => m.id === msg.id)) return prev;
-// //           const newMessages = [...prev, msg];
-
-// //           // Если это текущая комната — сразу отмечаем как прочитанное
-// //           markRoomAsRead(currentRoom, msg.id);
-
-// //           return newMessages;
-// //         });
-// //       } else {
-// //         // Если сообщение из другой комнаты — обновляем список комнат (счётчик непрочитанных)
-// //         loadRooms();
-// //       }
-// //     });
-
-// //     socket.on('error', (e) => console.error('socket error', e));
-
-// //     return () => socket.disconnect();
-// //   }, [user, currentRoom]); // eslint-disable-line react-hooks/exhaustive-deps
-
-//   // Переключение комнаты
-//   const switchRoom = (roomId) => {
-//     if (roomId === currentRoom) return;
-
-//     if (socketRef.current) {
-//       socketRef.current.emit('leave', currentRoom);
-//       socketRef.current.emit('join', roomId);
-//     }
-
-//     setCurrentRoom(roomId);
-//     setMessages([]);
-//     setSidebarOpen(false);
-
-//     // Загружаем историю и отмечаем как прочитанное
-//     loadMessages(roomId);
-//   };
-
-//   // Создание комнаты
-//   const createRoom = () => {
-//     const name = newRoomName.trim().toLowerCase().replace(/\s+/g, '-');
-//     if (!name) return;
-//     if (!/^[a-z0-9-]+$/.test(name)) {
-//       alert('Только латиница, цифры и дефис');
-//       return;
-//     }
-//     switchRoom(name);
-//     setNewRoomName('');
-//     setShowNewRoomInput(false);
-//   };
-
-//   // Отправка сообщения
-//     const send = () => {
-//     if (!text.trim() || !socketRef.current) return;
-    
-//     socketRef.current.emit('sendMessage', {
-//       roomId: currentRoom,
-//       text: text.trim(),
-//     });
-    
-//     setText('');
-    
-//     // Сбрасываем таймер и статус при отправке
-//     if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
-//     socketRef.current.emit('stopTyping', { roomId: currentRoom, username: user.username });
-//     setTypingUsers([]); // На всякий случай очищаем локальный список
-//   };
-// //   const send = () => {
-// //     if (!text.trim() || !socketRef.current) return;
-// //     socketRef.current.emit('sendMessage', {
-// //       roomId: currentRoom,
-// //       text: text.trim(),
-// //     });
-// //     setText('');
-// //   };
-
-//   const handleKeyDown = (e) => {
-//     if (e.key === 'Enter' && !e.shiftKey) {
-//       e.preventDefault();
-//       send();
-//     }
-//   };
-
-//   if (loading || !user) {
-//     return (
-//       <div className="min-vh-100 d-flex align-items-center justify-content-center">
-//         <div className="spinner-border text-primary" role="status">
-//           <span className="visually-hidden">Загрузка...</span>
-//         </div>
-//       </div>
-//     );
-//   }
-
-//   return (
-//     <div className="min-vh-100 bg-body d-flex flex-column">
-//       {/* Header */}
-//       <nav className="navbar navbar-dark bg-primary shadow-sm">
-//         <div className="container-fluid">
-//           <button
-//             className="btn btn-link  d-lg-none p-0 me-2"
-//             onClick={() => setSidebarOpen(!sidebarOpen)}
-//           >
-//             ☰
-//           </button>
-//           <span className="navbar-brand mb-0 h1">💬 Chat</span>
-//           <div className="d-flex align-items-center gap-3">
-//             <span className="navbar-text ">👤 {user.username}</span>
-//             <span className={`badge ${isConnected ? 'bg-success' : 'bg-danger'}`}>
-//               {isConnected ? 'Online' : 'Offline'}
-//             </span>
-//             <div className="form-check form-switch">
-//               <input
-//                 className="form-check-input"
-//                 type="checkbox"
-//                 id="themeSwitch"
-//                 checked={theme === 'dark'}
-//                 onChange={(e) => setTheme(e.target.checked ? 'dark' : 'light')}
-//               />
-//               <label className="form-check-label " htmlFor="themeSwitch">
-//                 {theme === 'dark' ? '🌙' : '☀️'}
-//               </label>
-//             </div>
-//             <button className="btn btn-outline-light btn-sm" onClick={logout}>
-//               Выйти
-//             </button>
-//           </div>
-//         </div>
-//       </nav>
-
-//       {/* Main */}
-//       <div className="container-fluid flex-grow-1 py-3">
-//         <div className="row g-3">
-//           {/* Sidebar */}
-//           <div className={`col-lg-3 ${sidebarOpen ? 'd-block' : 'd-none d-lg-block'}`}>
-//             <div className="card shadow-sm sticky-top" style={{ top: '1rem' }}>
-//               <div className="card-header  d-flex justify-content-between align-items-center">
-//                 <h6 className="mb-0">Комнаты</h6>
-//                 <button
-//                   className="btn btn-sm btn-primary"
-//                   onClick={() => setShowNewRoomInput(!showNewRoomInput)}
-//                 >
-//                   +
-//                 </button>
-//               </div>
-
-//               {showNewRoomInput && (
-//                 <div className="card-body border-bottom p-2">
-//                   <div className="input-group input-group-sm">
-//                     <input
-//                       type="text"
-//                       className="form-control"
-//                       placeholder="название-комнаты"
-//                       value={newRoomName}
-//                       onChange={(e) => setNewRoomName(e.target.value)}
-//                       onKeyDown={(e) => e.key === 'Enter' && createRoom()}
-//                       autoFocus
-//                     />
-//                     <button className="btn btn-success" onClick={createRoom}>
-//                       ✓
-//                     </button>
-//                   </div>
-//                 </div>
-//               )}
-
-//               <div
-//                 className="list-group list-group-flush"
-//                 style={{ maxHeight: '70vh', overflowY: 'auto' }}
-//               >
-//                 {rooms.map((r) => (
-//                   <button
-//                     key={r.roomId}
-//                     className={`list-group-item list-group-item-action d-flex justify-content-between align-items-center ${
-//                       currentRoom === r.roomId ? 'active' : ''
-//                     }`}
-//                     onClick={() => switchRoom(r.roomId)}
-//                   >
-//                     <span># {r.roomId}</span>
-//                     {r.unreadCount > 0 && currentRoom !== r.roomId && (
-//                       <span className="badge bg-danger rounded-pill">
-//                         {r.unreadCount}
-//                       </span>
-//                     )}
-//                   </button>
-//                 ))}
-//               </div>
-//             </div>
-//           </div>
-
-//           {/* Chat */}
-//           <div className="col-lg-9">
-//             <div className="card shadow-sm">
-//               <div className="card-header  py-3">
-//                 <h5 className="mb-0 text-primary"># {currentRoom}</h5>
-//               </div>
-
-//               <div
-//                 className="card-body bg-body"
-//                 style={{ height: '60vh', overflowY: 'auto' }}
-//               >
-//                 {messages.length === 0 ? (
-//                   <div className="text-center text-muted py-5">
-//                     <p className="mb-0">Пока нет сообщений</p>
-//                     <small>Напишите первое!</small>
-//                   </div>
-//                 ) : (
-//                   messages.map((m) => (
-//                     <div
-//                       key={m.id}
-//                       className={`mb-3 ${m.userId == user.id ? 'text-end' : 'text-start'}`}
-//                     >
-//                       <div
-//                         className={`d-inline-block px-3 py-2 rounded-3 ${
-//                           m.userId === user.id ? 'bg-primary ' : ' border'
-//                         }`}
-//                         style={{ maxWidth: '70%' }}
-//                       >
-//                         {m.userId !== user.id && (
-//                           <small className="d-block text-primary mb-1 fw-bold">
-//                             {m.username}
-//                           </small>
-//                         )}
-//                         <p className="mb-1">{m.text}</p>
-//                         <small
-//                           className={m.userId === user.id ? '-50' : 'text-muted'}
-//                         >
-//                           {new Date(m.createdAt).toLocaleTimeString()}
-//                         </small>
-//                       </div>
-//                     </div>
-//                   ))
-//                 )}
-//                 <div ref={messagesEndRef} />
-//               </div>
-//               {/* Индикатор "Печатает..." */}
-//               {typingUsers.length > 0 && (
-//                 <div className="px-3 pb-2">
-//                   <small className="text-muted fst-italic">
-//                     {typingUsers.length === 1 
-//                       ? `✍️ ${typingUsers[0]} печатает...` 
-//                       : `✍️ Печатают: ${typingUsers.join(', ')}`
-//                     }
-//                   </small>
-//                 </div>
-//               )}
-
-//               <div className="card-footer">
-//                 <div className="input-group">
-//                   <input
-//                     type="text"
-//                     className="form-control form-control-lg"
-//                     placeholder={`Сообщение в #${currentRoom}...`}
-//                     value={text}
-//                     onChange={handleInputChange} // <-- ЗАМЕНИТЕ onChange ЗДЕСЬ
-//                     onKeyDown={handleKeyDown}
-//                     disabled={!isConnected}
-//                   />
-//                   <button
-//                     className="btn btn-primary btn-lg px-4"
-//                     onClick={send}
-//                     disabled={!isConnected || !text.trim()}
-//                   >
-//                     Отправить
-//                   </button>
-//                 </div>
-//               </div>
-//             </div>
-//           </div>
-//         </div>
-//       </div>
-//     </div>
-//   );
-// }
-
-
-
-// import { useEffect, useRef, useState } from 'react';
-// import { useRouter } from 'next/router';
-// import { io } from 'socket.io-client';
-// import { useAuth } from '../lib/auth-context';
-
-// export default function Home({ theme, setTheme }) {
-//   const { user, loading, logout } = useAuth();
-//   const router = useRouter();
-
-//   const [rooms, setRooms] = useState([]);
-//   const [currentRoom, setCurrentRoom] = useState('general');
-//   const [messages, setMessages] = useState([]);
-//   const [text, setText] = useState('');
-//   const [isConnected, setIsConnected] = useState(false);
-//   const [newRoomName, setNewRoomName] = useState('');
-//   const [showNewRoomInput, setShowNewRoomInput] = useState(false);
-//   const [sidebarOpen, setSidebarOpen] = useState(false);
-
-//   const socketRef = useRef(null);
-//   const messagesEndRef = useRef(null);
-
-//   // Редирект если не авторизован
-//   useEffect(() => {
-//     if (!loading && !user) {
-//       router.push('/login');
-//     }
-//   }, [user, loading, router]);
-
-//   // Автопрокрутка
-//   useEffect(() => {
-//     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-//   }, [messages]);
-
-//   const loadRooms = async () => {
-//     try {
-//       const res = await fetch('/api/rooms');
-//       const data = await res.json();
-//       setRooms(data.rooms || []);
-//     } catch (e) {
-//       console.error('loadRooms error', e);
-//     }
-//   };
-
-//   const loadMessages = async (roomId) => {
-//     try {
-//       const res = await fetch(`/api/messages?roomId=${roomId}&limit=50`);
-//       const data = await res.json();
-//       setMessages(data.messages || []);
-//     } catch (e) {
-//       console.error('loadMessages error', e);
-//     }
-//   };
-
-//   // Подключение к сокетам
-//   useEffect(() => {
-//     if (!user) return;
-
-//     const token = localStorage.getItem('token');
-//     const socket = io({
-//       path: '/socket.io',
-//       auth: { token },
-//     });
-//     socketRef.current = socket;
-
-//     socket.on('connect', () => {
-//       setIsConnected(true);
-//       socket.emit('join', currentRoom);
-//     });
-
-//     socket.on('disconnect', () => {
-//       setIsConnected(false);
-//     });
-
-//     socket.on('message', (msg) => {
-//       if (msg.roomId === currentRoom) {
-//         setMessages((prev) =>
-//           prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]
-//         );
-//         loadRooms();
-//       }
-//     });
-
-//     socket.on('error', (e) => console.error('socket error', e));
-
-//     return () => socket.disconnect();
-//   }, [user]); // eslint-disable-line react-hooks/exhaustive-deps
-
-//   // Загрузка комнат и сообщений
-//   useEffect(() => {
-//     if (user) {
-//       loadRooms();
-//       loadMessages(currentRoom);
-//     }
-//   }, [user, currentRoom]);
-
-//   const switchRoom = (roomId) => {
-//     if (roomId === currentRoom) return;
-
-//     if (socketRef.current) {
-//       socketRef.current.emit('leave', currentRoom);
-//       socketRef.current.emit('join', roomId);
-//     }
-
-//     setCurrentRoom(roomId);
-//     setMessages([]);
-//     setSidebarOpen(false);
-//   };
-
-//   const createRoom = () => {
-//     const name = newRoomName.trim().toLowerCase().replace(/\s+/g, '-');
-//     if (!name) return;
-//     if (!/^[a-z0-9-]+$/.test(name)) {
-//       alert('Только латиница, цифры и дефис');
-//       return;
-//     }
-//     switchRoom(name);
-//     setNewRoomName('');
-//     setShowNewRoomInput(false);
-//   };
-
-//   const send = () => {
-//     if (!text.trim() || !socketRef.current) return;
-//     socketRef.current.emit('sendMessage', {
-//       roomId: currentRoom,
-//       text: text.trim(),
-//     });
-//     setText('');
-//   };
-
-//   const handleKeyDown = (e) => {
-//     if (e.key === 'Enter' && !e.shiftKey) {
-//       e.preventDefault();
-//       send();
-//     }
-//   };
-
-//   const getRoomBadge = (roomId) => {
-//     const room = rooms.find((r) => r.roomId === roomId);
-//     return room ? room.messageCount : 0;
-//   };
-
-//   if (loading || !user) {
-//     return (
-//       <div className="min-vh-100 d-flex align-items-center justify-content-center">
-//         <div className="spinner-border text-primary" role="status">
-//           <span className="visually-hidden">Загрузка...</span>
-//         </div>
-//       </div>
-//     );
-//   }
-
-//   return (
-//     <div className="min-vh-100 bg-body d-flex flex-column">
-//       {/* Header */}
-//       <nav className="navbar navbar-dark bg-primary shadow-sm">
-//         <div className="container-fluid">
-//           <button
-//             className="btn btn-link  d-lg-none p-0 me-2"
-//             onClick={() => setSidebarOpen(!sidebarOpen)}
-//           >
-//             ☰
-//           </button>
-//           <span className="navbar-brand mb-0 h1">💬 Chat</span>
-//           <div className="d-flex align-items-center gap-3">
-//             <span className="navbar-text ">
-//               👤 {user.username}
-//             </span>
-//             <span className={`badge ${isConnected ? 'bg-success' : 'bg-danger'}`}>
-//               {isConnected ? 'Online' : 'Offline'}
-//             </span>
-//             <div className="form-check form-switch">
-//               <input
-//                 className="form-check-input"
-//                 type="checkbox"
-//                 id="themeSwitch"
-//                 checked={theme === 'dark'}
-//                 onChange={(e) => setTheme(e.target.checked ? 'dark' : 'light')}
-//               />
-//               <label className="form-check-label " htmlFor="themeSwitch">
-//                 {theme === 'dark' ? '🌙' : '☀️'}
-//               </label>
-//             </div>
-//             <button className="btn btn-outline-light btn-sm" onClick={logout}>
-//               Выйти
-//             </button>
-//           </div>
-//         </div>
-//       </nav>
-
-//       {/* Main */}
-//       <div className="container-fluid flex-grow-1 py-3">
-//         <div className="row h-100 g-3">
-//           {/* Sidebar */}
-//           <div className={`col-lg-3 ${sidebarOpen ? 'd-block' : 'd-none d-lg-block'}`}>
-//             <div className="card shadow-sm sticky-top" style={{ top: '1rem' }}>
-//               <div className="card-header  d-flex justify-content-between align-items-center">
-//                 <h6 className="mb-0">Комнаты</h6>
-//                 <button
-//                   className="btn btn-sm btn-primary"
-//                   onClick={() => setShowNewRoomInput(!showNewRoomInput)}
-//                 >
-//                   +
-//                 </button>
-//               </div>
-
-//               {showNewRoomInput && (
-//                 <div className="card-body border-bottom p-2">
-//                   <div className="input-group input-group-sm">
-//                     <input
-//                       type="text"
-//                       className="form-control"
-//                       placeholder="название-комнаты"
-//                       value={newRoomName}
-//                       onChange={(e) => setNewRoomName(e.target.value)}
-//                       onKeyDown={(e) => e.key === 'Enter' && createRoom()}
-//                       autoFocus
-//                     />
-//                     <button className="btn btn-success" onClick={createRoom}>
-//                       ✓
-//                     </button>
-//                   </div>
-//                 </div>
-//               )}
-
-//               <div className="list-group list-group-flush" style={{ maxHeight: '70vh', overflowY: 'auto' }}>
-//                 <button
-//                   className={`list-group-item list-group-item-action d-flex justify-content-between align-items-center ${
-//                     currentRoom === 'general' ? 'active' : ''
-//                   }`}
-//                   onClick={() => switchRoom('general')}
-//                 >
-//                   <span># general</span>
-//                   {getRoomBadge('general') > 0 && currentRoom !== 'general' && (
-//                     <span className="badge bg-secondary rounded-pill">
-//                       {getRoomBadge('general')}
-//                     </span>
-//                   )}
-//                 </button>
-
-//                 {rooms
-//                   .filter((r) => r.roomId !== 'general')
-//                   .map((r) => (
-//                     <button
-//                       key={r.roomId}
-//                       className={`list-group-item list-group-item-action d-flex justify-content-between align-items-center ${
-//                         currentRoom === r.roomId ? 'active' : ''
-//                       }`}
-//                       onClick={() => switchRoom(r.roomId)}
-//                     >
-//                       <span># {r.roomId}</span>
-//                       {currentRoom !== r.roomId && (
-//                         <span className="badge bg-secondary rounded-pill">
-//                           {r.messageCount}
-//                         </span>
-//                       )}
-//                     </button>
-//                   ))}
-//               </div>
-//             </div>
-//           </div>
-
-//           {/* Chat */}
-//           <div className="col-lg-9">
-//             <div className="card shadow-sm">
-//               <div className="card-header  py-3">
-//                 <h5 className="mb-0 text-primary"># {currentRoom}</h5>
-//               </div>
-
-//               <div
-//                 className="card-body bg-body"
-//                 style={{ height: '60vh', overflowY: 'auto' }}
-//               >
-//                 {messages.length === 0 ? (
-//                   <div className="text-center text-muted py-5">
-//                     <p className="mb-0">Пока нет сообщений</p>
-//                     <small>Напишите первое!</small>
-//                   </div>
-//                 ) : (
-//                   messages.map((m) => (
-//                     <div
-//                       key={m.id}
-//                       className={`mb-3 ${m.userId === user.id ? 'text-end' : 'text-start'}`}
-//                     >
-//                       <div
-//                         className={`d-inline-block px-3 py-2 rounded-3 ${
-//                           m.userId === user.id
-//                             ? 'bg-primary '
-//                             : 'bg-body border'
-//                         }`}
-//                         style={{ maxWidth: '70%' }}
-//                       >
-//                         {m.userId !== user.id && (
-//                           <small className="d-block text-primary mb-1 fw-bold">
-//                             {m.username}
-//                           </small>
-//                         )}
-//                         <p className="mb-1">{m.text}</p>
-//                         <small className={m.userId === user.id ? 'text-blue-50' : 'text-muted'}>
-//                           {new Date(m.createdAt).toLocaleTimeString()}
-//                         </small>
-//                       </div>
-//                     </div>
-//                   ))
-//                 )}
-//                 <div ref={messagesEndRef} />
-//               </div>
-
-//               <div className="card-footer ">
-//                 <div className="input-group">
-//                   <input
-//                     type="text"
-//                     className="form-control form-control-lg"
-//                     placeholder={`Сообщение в #${currentRoom}...`}
-//                     value={text}
-//                     onChange={(e) => setText(e.target.value)}
-//                     onKeyDown={handleKeyDown}
-//                     disabled={!isConnected}
-//                   />
-//                   <button
-//                     className="btn btn-primary btn-lg px-4"
-//                     onClick={send}
-//                     disabled={!isConnected || !text.trim()}
-//                   >
-//                     Отправить
-//                   </button>
-//                 </div>
-//               </div>
-//             </div>
-//           </div>
-//         </div>
-//       </div>
-//     </div>
-//   );
-// }
-
-
-// import { useEffect, useRef, useState } from 'react';
-// import { io } from 'socket.io-client';
-
-// const USER_ID = 'user-1';
-// const USERNAME = 'Alice';
-
-// export default function Home({ theme, setTheme }) {
-//   const [rooms, setRooms] = useState([]);
-//   const [currentRoom, setCurrentRoom] = useState('general');
-//   const [messages, setMessages] = useState([]);
-//   const [text, setText] = useState('');
-//   const [isConnected, setIsConnected] = useState(false);
-//   const [newRoomName, setNewRoomName] = useState('');
-//   const [showNewRoomInput, setShowNewRoomInput] = useState(false);
-//   const [sidebarOpen, setSidebarOpen] = useState(false); // для мобильных
-  
-//   const socketRef = useRef(null);
-//   const messagesEndRef = useRef(null);
-
-//   // Автопрокрутка
-//   useEffect(() => {
-//     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-//   }, [messages]);
-
-//   // Загрузка списка комнат
-//   const loadRooms = async () => {
-//     try {
-//       const res = await fetch('/api/rooms');
-//       const data = await res.json();
-//       setRooms(data.rooms || []);
-//     } catch (e) {
-//       console.error('loadRooms error', e);
-//     }
-//   };
-
-//   // Загрузка истории комнаты
-//   const loadMessages = async (roomId) => {
-//     try {
-//       const res = await fetch(`/api/messages?roomId=${roomId}&limit=50`);
-//       const data = await res.json();
-//       setMessages(data.messages || []);
-//     } catch (e) {
-//       console.error('loadMessages error', e);
-//     }
-//   };
-
-//   // Инициализация
-//   useEffect(() => {
-//     loadRooms();
-//     loadMessages(currentRoom);
-
-//     const socket = io({ path: '/socket.io' });
-//     socketRef.current = socket;
-
-//     socket.on('connect', () => {
-//       setIsConnected(true);
-//       socket.emit('join', currentRoom);
-//     });
-
-//     socket.on('disconnect', () => {
-//       setIsConnected(false);
-//     });
-
-//     socket.on('message', (msg) => {
-//       // Принимаем только сообщения из ТЕКУЩЕЙ комнаты
-//       if (msg.roomId === currentRoom) {
-//         setMessages((prev) =>
-//           prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]
-//         );
-//         // Обновляем список комнат (новая активность)
-//         loadRooms();
-//       }
-//     });
-
-//     socket.on('error', (e) => console.error('socket error', e));
-
-//     return () => socket.disconnect();
-//   }, []); // eslint-disable-line react-hooks/exhaustive-deps
-
-//   // Смена комнаты
-//   const switchRoom = (roomId) => {
-//     if (roomId === currentRoom) return;
-
-//     // 1) Говорим сокету выйти из старой и войти в новую
-//     if (socketRef.current) {
-//       socketRef.current.emit('leave', currentRoom);
-//       socketRef.current.emit('join', roomId);
-//     }
-
-//     // 2) Меняем состояние
-//     setCurrentRoom(roomId);
-//     setMessages([]); // очищаем старые сообщения
-//     setSidebarOpen(false); // закрываем сайдбар на мобильных
-
-//     // 3) Подгружаем историю новой комнаты
-//     loadMessages(roomId);
-//   };
-
-//   // Создание новой комнаты (просто отправляем первое сообщение)
-//   const createRoom = () => {
-//     const name = newRoomName.trim().toLowerCase().replace(/\s+/g, '-');
-//     if (!name) return;
-//     if (!/^[a-z0-9-]+$/.test(name)) {
-//       alert('Только латиница, цифры и дефис');
-//       return;
-//     }
-//     switchRoom(name);
-//     setNewRoomName(name);
-//     setShowNewRoomInput(true);
-//   };
-
-//   const send = () => {
-//     if (!text.trim() || !socketRef.current) return;
-//     socketRef.current.emit('sendMessage', {
-//       roomId: currentRoom,
-//       userId: USER_ID,
-//       username: USERNAME,
-//       text: text.trim(),
-//     });
-//     setText('');
-//   };
-
-//   const handleKeyDown = (e) => {
-//     if (e.key === 'Enter' && !e.shiftKey) {
-//       e.preventDefault();
-//       send();
-//     }
-//   };
-
-//   // Счётчик непрочитанных (упрощённо — просто число сообщений)
-//   const getRoomBadge = (roomId) => {
-//     const room = rooms.find((r) => r.roomId === roomId);
-//     return room ? room.messageCount : 0;
-//   };
-
-//   return (
-//     <div className="min-vh-100 bg-body d-flex flex-column">
-//       {/* Header */}
-//       <nav className="navbar navbar-dark bg-primary shadow-sm">
-//         <div className="container-fluid">
-//           <button
-//             className="btn btn-link  d-lg-none p-0 me-2"
-//             onClick={() => setSidebarOpen(!sidebarOpen)}
-//           >
-//             ☰
-//           </button>
-//           <span className="navbar-brand mb-0 h1">💬 Chat</span>
-//           <span className="navbar-text">
-//             <span className={`badge ${isConnected ? 'bg-success' : 'bg-danger'} me-2`}>
-//               {isConnected ? 'Online' : 'Offline'}
-//             </span>
-//           </span>
-//             {/* Переключатель темы */}
-//            <div className="form-check form-switch">
-//              <input
-//               className="form-check-input"
-//               type="checkbox"
-//               id="themeSwitch"
-//               checked={theme === 'dark'}
-//               onChange={(e) => setTheme(e.target.checked ? 'dark' : 'light')}
-//             />
-//             <label className="form-check-label " htmlFor="themeSwitch">
-//               {theme === 'dark' ? '🌙' : '☀️'}
-//             </label>
-//           </div>
-//         </div>
-
-        
-//       </nav>
-
-//       {/* Main layout */}
-//       <div className="container-fluid flex-grow-1 py-3">
-//         <div className="row h-100 g-3">
-          
-//           {/* Sidebar */}
-//           <div className={`col-lg-3 ${sidebarOpen ? 'd-block' : 'd-none d-lg-block'}`}>
-//             <div className="card shadow-sm sticky-top" style={{ top: '1rem' }}>
-//               <div className="card-header  d-flex justify-content-between align-items-center">
-//                 <h6 className="mb-0">Комнаты</h6>
-//                 <button
-//                   className="btn btn-sm btn-primary"
-//                   onClick={() => setShowNewRoomInput(!showNewRoomInput)}
-//                   title="Создать комнату"
-//                 >
-//                   +
-//                 </button>
-//               </div>
-
-//               {/* Форма создания */}
-//               {showNewRoomInput && (
-//                 <div className="card-body border-bottom p-2">
-//                   <div className="input-group input-group-sm">
-//                     <input
-//                       type="text"
-//                       className="form-control"
-//                       placeholder="название-комнаты"
-//                       value={newRoomName}
-//                       onChange={(e) => setNewRoomName(e.target.value)}
-//                       onKeyDown={(e) => e.key === 'Enter' && createRoom()}
-//                       autoFocus
-//                     />
-//                     <button className="btn btn-success" onClick={createRoom}>
-//                       ✓
-//                     </button>
-//                   </div>
-//                   <small className="text-muted">Только a-z, 0-9, -</small>
-//                 </div>
-//               )}
-
-//               {/* Список комнат */}
-//               <div className="list-group list-group-flush" style={{ maxHeight: '70vh', overflowY: 'auto' }}>
-//                 {/* Всегда показываем general, даже если пуста */}
-//                 <button
-//                   className={`list-group-item list-group-item-action d-flex justify-content-between align-items-center ${
-//                     currentRoom === 'general' ? 'active' : ''
-//                   }`}
-//                   onClick={() => switchRoom('general')}
-//                 >
-//                   <span># general</span>
-//                   {getRoomBadge('general') > 0 && currentRoom !== 'general' && (
-//                     <span className="badge bg-secondary rounded-pill">
-//                       {getRoomBadge('general')}
-//                     </span>
-//                   )}
-//                 </button>
-
-//                 {rooms
-//                   .filter((r) => r.roomId !== 'general')
-//                   .map((r) => (
-//                     <button
-//                       key={r.roomId}
-//                       className={`list-group-item list-group-item-action d-flex justify-content-between align-items-center ${
-//                         currentRoom === r.roomId ? 'active' : ''
-//                       }`}
-//                       onClick={() => switchRoom(r.roomId)}
-//                     >
-//                       <span># {r.roomId}</span>
-//                       {currentRoom !== r.roomId && (
-//                         <span className="badge bg-secondary rounded-pill">
-//                           {r.messageCount}
-//                         </span>
-//                       )}
-//                     </button>
-//                   ))}
-//               </div>
-//             </div>
-//           </div>
-
-//           {/* Chat area */}
-//           <div className="col-lg-9">
-//             <div className="card shadow-sm">
-//               <div className="card-header  py-3">
-//                 <h5 className="mb-0 text-primary">
-//                   # {currentRoom}
-//                 </h5>
-//               </div>
-
-//               {/* Messages */}
-//               <div
-//                 className="card-body bg-body"
-//                 style={{ height: '60vh', overflowY: 'auto' }}
-//               >
-//                 {messages.length === 0 ? (
-//                   <div className="text-center text-muted py-5">
-//                     <p className="mb-0">Пока нет сообщений</p>
-//                     <small>Напишите первое!</small>
-//                   </div>
-//                 ) : (
-//                   messages.map((m) => (
-//                     <div
-//                       key={m.id}
-//                       className={`mb-3 ${m.userId === USER_ID ? 'text-end' : 'text-start'}`}
-//                     >
-//                       <div
-//                         className={`d-inline-block px-3 py-2 rounded-3 ${
-//                           m.userId === USER_ID
-//                             ? 'bg-primary '
-//                             : ' border'
-//                         }`}
-//                         style={{ maxWidth: '70%' }}
-//                       >
-//                         {m.userId !== USER_ID && (
-//                           <small className="d-block text-primary mb-1 fw-bold">
-//                             {m.username}
-//                           </small>
-//                         )}
-//                         <p className="mb-1">{m.text}</p>
-//                         <small className={m.userId === USER_ID ? '-50' : 'text-muted'}>
-//                           {new Date(m.createdAt).toLocaleTimeString()}
-//                         </small>
-//                       </div>
-//                     </div>
-//                   ))
-//                 )}
-//                 <div ref={messagesEndRef} />
-//               </div>
-
-//               {/* Input */}
-//               <div className="card-footer ">
-//                 <div className="input-group">
-//                   <input
-//                     type="text"
-//                     className="form-control form-control-lg"
-//                     placeholder={`Сообщение в #${currentRoom}...`}
-//                     value={text}
-//                     onChange={(e) => setText(e.target.value)}
-//                     onKeyDown={handleKeyDown}
-//                     disabled={!isConnected}
-//                   />
-//                   <button
-//                     className="btn btn-primary btn-lg px-4"
-//                     onClick={send}
-//                     disabled={!isConnected || !text.trim()}
-//                   >
-//                     Отправить
-//                   </button>
-//                 </div>
-//               </div>
-//             </div>
-//           </div>
-
-//         </div>
-//       </div>
-//     </div>
-//   );
-// }
-
-
-
-
-
-
-// import { useEffect, useRef, useState } from 'react';
-// import { io } from 'socket.io-client';
-
-// const ROOM_ID = 'general';
-// const USER_ID = 'user-1';
-// const USERNAME = 'Alice';
-
-// export default function Home({ theme, setTheme }) {
-//   const [messages, setMessages] = useState([]);
-//   const [text, setText] = useState('');
-//   const [isConnected, setIsConnected] = useState(false);
-//   const socketRef = useRef(null);
-//   const messagesEndRef = useRef(null);
-
-//   // Автопрокрутка вниз
-//   useEffect(() => {
-//     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-//   }, [messages]);
-
-//   // Загрузка истории
-//   useEffect(() => {
-//     fetch(`/api/messages?roomId=${ROOM_ID}&limit=50`)
-//       .then((r) => r.json())
-//       .then((data) => setMessages(data.messages || []))
-//       .catch(console.error);
-//   }, []);
-
-//   // Подключение к сокетам
-//   useEffect(() => {
-//     const socket = io({ path: '/socket.io' });
-//     socketRef.current = socket;
-
-//     socket.on('connect', () => {
-//       setIsConnected(true);
-//       socket.emit('join', ROOM_ID);
-//     });
-
-//     socket.on('disconnect', () => {
-//       setIsConnected(false);
-//     });
-
-//     socket.on('message', (msg) => {
-//       setMessages((prev) =>
-//         prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]
-//       );
-//     });
-
-//     socket.on('error', (e) => console.error('socket error', e));
-
-//     return () => socket.disconnect();
-//   }, []);
-
-//   const send = () => {
-//     if (!text.trim() || !socketRef.current) return;
-//     socketRef.current.emit('sendMessage', {
-//       roomId: ROOM_ID,
-//       userId: USER_ID,
-//       username: USERNAME,
-//       text: text.trim(),
-//     });
-//     setText('');
-//   };
-
-//   const handleKeyDown = (e) => {
-//     if (e.key === 'Enter' && !e.shiftKey) {
-//       e.preventDefault();
-//       send();
-//     }
-//   };
-
-//   return (
-//     <div className="min-vh-80">
-//       {/* Header */}
-//       <nav className="navbar navbar-expand-lg navbar-dark bg-primary shadow-sm">
-//         <div className="container">
-//           <span className="navbar-brand mb-0 h1">
-//             💬 Chat
-//           </span>
-//           <span className="navbar-text">
-//             <span className={`badge ${isConnected ? 'bg-success' : 'bg-danger'} me-2`}>
-//               {isConnected ? 'Online' : 'Offline'}
-//             </span>
-//             <span className="-50">Комната: <strong>{ROOM_ID}</strong></span>
-//           </span>
-//         </div>
-//       </nav>
-
-//       {/* Main */}
-//       <div className="container py-4">
-//         <div className="row justify-content-center">
-//           <div className="col-lg-8 col-md-10">
-            
-//             {/* Chat Card */}
-//             <div className="card shadow">
-//               <div className="card-header bg-gray py-3">
-//                 <h5 className="mb-0 text-primary">
-//                   📝 Сообщения
-//                 </h5>
-//               </div>
-              
-//               {/* Messages Area */}
-//               <div 
-//                 className="card-body"
-//                 style={{ height: '500px', overflowY: 'auto' }}
-//               >
-//                 {messages.length === 0 ? (
-//                   <div className="text-center text-muted py-5">
-//                     <p className="mb-0">Нет сообщений</p>
-//                     <small>Будьте первым!</small>
-//                   </div>
-//                 ) : (
-//                   messages.map((m) => (
-//                     <div
-//                       key={m.id}
-//                       className={`mb-3 ${m.userId === USER_ID ? 'text-end' : 'text-start'}`}
-//                     >
-//                       <div
-//                         className={`d-inline-block px-3 py-2 rounded-3 ${
-//                           m.userId === USER_ID
-//                             ? 'bg-primary '
-//                             : ' border'
-//                         }`}
-//                         style={{ maxWidth: '70%' }}
-//                       >
-//                         {m.userId !== USER_ID && (
-//                           <small className="d-block text-primary mb-1 fw-bold">
-//                             {m.username}
-//                           </small>
-//                         )}
-//                         <p className="mb-1">{m.text}</p>
-//                         <small className={m.userId === USER_ID ? '-50' : 'text-muted'}>
-//                           {new Date(m.createdAt).toLocaleTimeString()}
-//                         </small>
-//                       </div>
-//                     </div>
-//                   ))
-//                 )}
-//                 <div ref={messagesEndRef} />
-//               </div>
-
-//               {/* Input Area */}
-//               <div className="card-footer bg-blue">
-                          
-//           {/* Переключатель темы */}
-//           <div className="form-check form-switch">
-//             <input
-//               className="form-check-input"
-//               type="checkbox"
-//               id="themeSwitch"
-//               checked={theme === 'dark'}
-//               onChange={(e) => setTheme(e.target.checked ? 'dark' : 'light')}
-//             />
-//             <label className="form-check-label " htmlFor="themeSwitch">
-//               {theme === 'dark' ? '🌙' : '☀️'}
-//             </label>
-//           </div>
-//                 <div className="input-group">
-//                   <input
-//                     type="text"
-//                     className="form-control form-control-lg"
-//                     placeholder="Введите сообщение..."
-//                     value={text}
-//                     onChange={(e) => setText(e.target.value)}
-//                     onKeyDown={handleKeyDown}
-//                     disabled={!isConnected}
-//                   />
-//                   <button
-//                     className="btn btn-primary btn-lg px-4"
-//                     onClick={send}
-//                     disabled={!isConnected || !text.trim()}
-//                   >
-//                     Отправить
-//                   </button>
-//                 </div>
-//                 <small className="text-muted mt-2 d-block">
-//                   Нажмите Enter для отправки
-//                 </small>
-//               </div>
-//             </div>
-
-//             {/* Stats */}
-//             <div className="row mt-3">
-//               <div className="col-6">
-//                 <div className="card text-center">
-//                   <div className="card-body py-2">
-//                     <h6 className="text-muted mb-0">Сообщений</h6>
-//                     <h3 className="mb-0 text-primary">{messages.length}</h3>
-//                   </div>
-//                 </div>
-//               </div>
-//               <div className="col-6">
-//                 <div className="card text-center">
-//                   <div className="card-body py-2">
-//                     <h6 className="text-muted mb-0">Комната</h6>
-//                     <h6 className="mb-0 text-success">{ROOM_ID}</h6>
-//                   </div>
-//                 </div>
-//               </div>
-//             </div>
-
-//           </div>
-//         </div>
-//       </div>
-//     </div>
-//   );
-// }
