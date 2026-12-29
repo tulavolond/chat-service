@@ -21,10 +21,14 @@ yarn-error.log*
 .env
 .env.local
 .env.*.local
-chat_db.sql
-android
+.env.*
+!.env.example
+*.keystore
+*.jks
+out
 debug.keystore
 backup.sql
+chat_db.sql
 
 # IDE
 .vscode/
