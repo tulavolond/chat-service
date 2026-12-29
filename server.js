@@ -1,3 +1,6 @@
+const path = require('path');
+require('dotenv').config({ path: path.resolve(__dirname, '.env'), override: true });
+
 require('dotenv').config();
 const { createServer } = require('http');
 const next = require('next');

@@ -3,17 +3,21 @@ import { useRouter } from 'next/router';
 import Head from 'next/head';
 import { io } from 'socket.io-client';
 import { useAuth } from '../lib/auth-context';
+import AppMenu from '../components/AppMenu';
 
 const URL_RE = /(https?:\/\/[^\s<>"']+)/i;
 const previewCache = new Map();
 let audioCtx = null;
 
-function blip(kind) {
+const DEFAULTS = { textSize: 14.6, compact: false, previews: true, volume: 70, sound: true };
+
+function blip(kind, volume) {
   try {
     const AC = window.AudioContext || window.webkitAudioContext;
     if (!AC) return;
     audioCtx = audioCtx || new AC();
     if (audioCtx.state === 'suspended') audioCtx.resume();
+    const peak = Math.max(0.0002, (volume / 100) * (kind === 'in' ? 0.09 : 0.055));
     const t = audioCtx.currentTime;
     const o = audioCtx.createOscillator();
     const g = audioCtx.createGain();
@@ -21,7 +25,7 @@ function blip(kind) {
     o.frequency.setValueAtTime(kind === 'in' ? 620 : 880, t);
     o.frequency.exponentialRampToValueAtTime(kind === 'in' ? 940 : 660, t + 0.12);
     g.gain.setValueAtTime(0.0001, t);
-    g.gain.exponentialRampToValueAtTime(kind === 'in' ? 0.07 : 0.04, t + 0.012);
+    g.gain.exponentialRampToValueAtTime(peak, t + 0.012);
     g.gain.exponentialRampToValueAtTime(0.0001, t + 0.22);
     o.connect(g).connect(audioCtx.destination);
     o.start(t); o.stop(t + 0.24);
@@ -37,7 +41,10 @@ const initials = (s) => String(s || '?').replace(/^#/, '').slice(0, 2).toUpperCa
 const timeOf = (d) => new Date(d).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
 const dayOf = (d) => new Date(d).toLocaleDateString('ru-RU', { day: 'numeric', month: 'long' });
 const token = () => (typeof window === 'undefined' ? '' : localStorage.getItem('token') || '');
-const authGet = (url) => fetch(url, { headers: { Authorization: `Bearer ${token()}` } }).then((r) => (r.ok ? r.json() : Promise.reject(new Error('HTTP ' + r.status))));
+const authGet = (url) => fetch(url, { headers: { Authorization: `Bearer ${token()}` } })
+  .then((r) => (r.ok ? r.json() : Promise.reject(new Error('HTTP ' + r.status))));
+const readNum = (k, d) => { const v = Number(localStorage.getItem(k)); return Number.isFinite(v) && v > 0 ? v : d; };
+const readBool = (k, d) => { const v = localStorage.getItem(k); return v === null ? d : v === '1'; };
 
 function Avatar({ name, size, live }) {
   const h = hue(name);
@@ -149,8 +156,13 @@ export default function Home({ theme, setTheme }) {
   const [editText, setEditText] = useState('');
   const [highlight, setHighlight] = useState(null);
   const [dragging, setDragging] = useState(false);
-  const [sound, setSound] = useState(true);
   const [uploading, setUploading] = useState(false);
+
+  const [sound, setSound] = useState(DEFAULTS.sound);
+  const [volume, setVolume] = useState(DEFAULTS.volume);
+  const [textSize, setTextSize] = useState(DEFAULTS.textSize);
+  const [compact, setCompact] = useState(DEFAULTS.compact);
+  const [previews, setPreviews] = useState(DEFAULTS.previews);
 
   const socketRef = useRef(null);
   const endRef = useRef(null);
@@ -160,15 +172,30 @@ export default function Home({ theme, setTheme }) {
   const typingTimer = useRef(null);
   const roomRef = useRef(currentRoom);
   const soundRef = useRef(sound);
+  const volRef = useRef(volume);
   const undoRef = useRef(null);
 
   useEffect(() => { roomRef.current = currentRoom; }, [currentRoom]);
-  useEffect(() => { soundRef.current = sound; }, [sound]);
+  useEffect(() => { soundRef.current = sound; localStorage.setItem('chat-sound', sound ? '1' : '0'); }, [sound]);
+  useEffect(() => { volRef.current = volume; localStorage.setItem('chat-volume', String(volume)); }, [volume]);
   useEffect(() => {
-    const s = localStorage.getItem('chat-sound');
-    if (s === '0') setSound(false);
+    localStorage.setItem('chat-text-size', String(textSize));
+    document.documentElement.style.setProperty('--t2-msg-size', `${textSize}px`);
+  }, [textSize]);
+  useEffect(() => {
+    localStorage.setItem('chat-compact', compact ? '1' : '0');
+    document.documentElement.setAttribute('data-compact', compact ? '1' : '0');
+  }, [compact]);
+  useEffect(() => { localStorage.setItem('chat-previews', previews ? '1' : '0'); }, [previews]);
+
+  useEffect(() => {
+    setSound(readBool('chat-sound', DEFAULTS.sound));
+    setVolume(readNum('chat-volume', DEFAULTS.volume));
+    setTextSize(readNum('chat-text-size', DEFAULTS.textSize));
+    setCompact(readBool('chat-compact', DEFAULTS.compact));
+    setPreviews(readBool('chat-previews', DEFAULTS.previews));
   }, []);
-  useEffect(() => { localStorage.setItem('chat-sound', sound ? '1' : '0'); }, [sound]);
+
   useEffect(() => { if (!loading && !user) router.push('/login'); }, [user, loading, router]);
 
   const notify = useCallback((msg, kind, undo) => {
@@ -241,7 +268,7 @@ export default function Home({ theme, setTheme }) {
         } : r).sort((a, b) => b.lastId - a.lastId);
       });
       if (msg.roomId !== roomRef.current) {
-        if (Number(msg.userId) !== Number(user.id) && soundRef.current) blip('in');
+        if (Number(msg.userId) !== Number(user.id) && soundRef.current) blip('in', volRef.current);
         return;
       }
       setMessages((prev) => {
@@ -251,7 +278,7 @@ export default function Home({ theme, setTheme }) {
         return [...prev, msg];
       });
       if (Number(msg.userId) !== Number(user.id)) {
-        if (soundRef.current) blip('in');
+        if (soundRef.current) blip('in', volRef.current);
         markRead(msg.roomId, msg.id);
       }
     });
@@ -393,7 +420,7 @@ export default function Home({ theme, setTheme }) {
     socketRef.current.emit('stopTyping', { roomId: currentRoom });
     setText(''); setPending(null);
     if (taRef.current) taRef.current.style.height = 'auto';
-    if (soundRef.current) blip('out');
+    if (soundRef.current) blip('out', volRef.current);
     setTimeout(() => {
       setMessages((p) => p.map((m) => (m.clientId === clientId && m.pending ? { ...m, failed: true, pending: false } : m)));
     }, 12000);
@@ -428,6 +455,34 @@ export default function Home({ theme, setTheme }) {
     setEditing(null);
   };
 
+  const exportChat = () => {
+    const lines = messages.map((m) => {
+      const stamp = new Date(m.createdAt).toLocaleString('ru-RU');
+      const body = m.deleted ? '[удалено]' : [m.text, m.imageUrl ? `${location.origin}${m.imageUrl}` : ''].filter(Boolean).join(' ');
+      return `[${stamp}] ${m.username}: ${body}`;
+    });
+    const head = `Chat T2020 — ${active?.type === 'dm' ? '' : '#'}${title}\nЭкспорт: ${new Date().toLocaleString('ru-RU')}\n\n`;
+    const blob = new Blob([head + lines.join('\n')], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `chat-${currentRoom}-${new Date().toISOString().slice(0, 10)}.txt`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+    notify('Переписка сохранена в файл');
+  };
+
+  const resetSettings = () => {
+    setTheme('dark');
+    setSound(DEFAULTS.sound);
+    setVolume(DEFAULTS.volume);
+    setTextSize(DEFAULTS.textSize);
+    setCompact(DEFAULTS.compact);
+    setPreviews(DEFAULTS.previews);
+  };
+
   const visibleRooms = useMemo(() => rooms.filter((r) => {
     if (filter === 'unread') return r.unreadCount > 0;
     if (filter === 'dm') return r.type === 'dm';
@@ -456,17 +511,28 @@ export default function Home({ theme, setTheme }) {
       <div className="t2-bg" /><div className="t2-grain" />
 
       <header className="t2-top">
-        <div className="t2-logo"><i>💬</i><span>Chat T2020</span></div>
-        <span className={`t2-pill ${connected ? 'on' : 'off'}`}><i className="t2-dot" />{connected ? 'Online' : 'Offline'}</span>
+        <AppMenu
+          user={user} logout={logout} connected={connected} unread={totalUnread}
+          roomsCount={rooms.length} onlineCount={online.length}
+          theme={theme} setTheme={setTheme}
+          sound={sound} setSound={setSound} volume={volume} setVolume={setVolume}
+          textSize={textSize} setTextSize={setTextSize}
+          compact={compact} setCompact={setCompact}
+          previews={previews} setPreviews={setPreviews}
+          onRefresh={loadRooms} onExport={exportChat}
+          onClearCache={() => previewCache.clear()}
+          onTestSound={() => blip('in', volume)}
+          onReset={resetSettings} notify={notify}
+        />
+        <span className={`t2-pill t2-conn ${connected ? 'on' : 'off'}`}>
+          <i className="t2-dot" /><span>{connected ? 'Online' : 'Offline'}</span>
+        </span>
         <div className="t2-spacer" />
-        <button className="t2-pill" onClick={() => setSound((s) => !s)} title="Звук сообщений">
-          {sound ? '🔊 Звук' : '🔇 Тихо'}
+        <button className="t2-iconbtn" onClick={() => setSound((s) => !s)}
+          title={sound ? 'Выключить звук' : 'Включить звук'} aria-label="Звук">
+          {sound ? '🔊' : '🔇'}
         </button>
-        <button className="t2-pill" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}>
-          {theme === 'dark' ? '🌙' : '☀️'}
-        </button>
-        <div className="t2-me"><Avatar name={user.username} size="sm" live /><span>{user.username}</span></div>
-        <button className="t2-pill" onClick={logout}>Выйти</button>
+        <button className="t2-iconbtn" onClick={() => setDrawer((d) => !d)} title="Информация и медиа">ℹ️</button>
       </header>
 
       <div className="t2-body">
@@ -538,12 +604,11 @@ export default function Home({ theme, setTheme }) {
             <div style={{ flex: 1, minWidth: 0 }}>
               <h2>{active?.type === 'dm' ? '' : '# '}{title}</h2>
               <div className="t2-sub">
-                {typing.length ? <span className="t2-typing-inline">{typing.join(', ')} печатает…</span>
+                {typing.length ? `${typing.join(', ')} печатает…`
                   : active?.type === 'dm' ? (peerOnline ? 'в сети' : 'не в сети')
-                  : 'Общая комната · участников видно по сообщениям'}
+                  : 'Общая комната'}
               </div>
             </div>
-            <button className="t2-iconbtn" onClick={() => setDrawer((d) => !d)} title="Информация и медиа">ℹ️</button>
           </div>
 
           <div className="t2-msgs t2-scroll">
@@ -560,7 +625,7 @@ export default function Home({ theme, setTheme }) {
               const own = Number(m.userId) === Number(user.id);
               const prev = messages[i - 1];
               const newDay = !prev || dayOf(prev.createdAt) !== dayOf(m.createdAt);
-              const link = !m.deleted && URL_RE.exec(m.text || '');
+              const link = previews && !m.deleted && URL_RE.exec(m.text || '');
               return (
                 <div key={m.id}>
                   {newDay ? <div className="t2-day">{dayOf(m.createdAt)}</div> : null}
@@ -649,6 +714,8 @@ export default function Home({ theme, setTheme }) {
             {media.length ? <div className="t2-media">{media.map((m) => (
               <img key={m.id} src={m.imageUrl} alt="" onClick={() => setLightbox(m.imageUrl)} />))}</div>
               : <div className="t2-empty">Пока нет фото в этом чате.</div>}
+            <div className="t2-section">Переписка</div>
+            <button className="t2-btn ghost" onClick={exportChat}>⬇ Сохранить в файл</button>
           </div>
         </div>
       ) : null}
