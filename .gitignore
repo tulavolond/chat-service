@@ -30,6 +30,15 @@ debug.keystore
 backup.sql
 chat_db.sql
 
+# ANDROID
+android/.gradle
+android/build
+android/app/build
+android/local.properties
+android/captures
+android/.idea
+
+
 # IDE
 .vscode/
 .idea/
