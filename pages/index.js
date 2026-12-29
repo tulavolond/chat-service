@@ -144,6 +144,7 @@ export default function Home({ theme, setTheme }) {
   const [results, setResults] = useState(null);
   const [typing, setTyping] = useState([]);
   const [sideOpen, setSideOpen] = useState(false);
+  const [sideCollapsed, setSideCollapsed] = useState(false);
   const [drawer, setDrawer] = useState(false);
   const [picker, setPicker] = useState(false);
   const [users, setUsers] = useState([]);
@@ -171,11 +172,39 @@ export default function Home({ theme, setTheme }) {
   const taRef = useRef(null);
   const typingTimer = useRef(null);
   const roomRef = useRef(currentRoom);
+  const roomsRef = useRef([]);
   const soundRef = useRef(sound);
   const volRef = useRef(volume);
   const undoRef = useRef(null);
 
+  useEffect(() => {
+    const apply = () => {
+      const vv = window.visualViewport;
+      const h = vv ? vv.height : window.innerHeight;
+      if (h > 0) document.documentElement.style.setProperty('--t2-vh', `${Math.round(h)}px`);
+    };
+    apply();
+    const vv = window.visualViewport;
+    if (vv) { vv.addEventListener('resize', apply); vv.addEventListener('scroll', apply); }
+    window.addEventListener('resize', apply);
+    window.addEventListener('orientationchange', apply);
+    return () => {
+      if (vv) { vv.removeEventListener('resize', apply); vv.removeEventListener('scroll', apply); }
+      window.removeEventListener('resize', apply);
+      window.removeEventListener('orientationchange', apply);
+    };
+  }, []);
+
+  useEffect(() => {
+    setSound(readBool('chat-sound', DEFAULTS.sound));
+    setVolume(readNum('chat-volume', DEFAULTS.volume));
+    setTextSize(readNum('chat-text-size', DEFAULTS.textSize));
+    setCompact(readBool('chat-compact', DEFAULTS.compact));
+    setPreviews(readBool('chat-previews', DEFAULTS.previews));
+  }, []);
+
   useEffect(() => { roomRef.current = currentRoom; }, [currentRoom]);
+  useEffect(() => { roomsRef.current = rooms; }, [rooms]);
   useEffect(() => { soundRef.current = sound; localStorage.setItem('chat-sound', sound ? '1' : '0'); }, [sound]);
   useEffect(() => { volRef.current = volume; localStorage.setItem('chat-volume', String(volume)); }, [volume]);
   useEffect(() => {
@@ -187,15 +216,6 @@ export default function Home({ theme, setTheme }) {
     document.documentElement.setAttribute('data-compact', compact ? '1' : '0');
   }, [compact]);
   useEffect(() => { localStorage.setItem('chat-previews', previews ? '1' : '0'); }, [previews]);
-
-  useEffect(() => {
-    setSound(readBool('chat-sound', DEFAULTS.sound));
-    setVolume(readNum('chat-volume', DEFAULTS.volume));
-    setTextSize(readNum('chat-text-size', DEFAULTS.textSize));
-    setCompact(readBool('chat-compact', DEFAULTS.compact));
-    setPreviews(readBool('chat-previews', DEFAULTS.previews));
-  }, []);
-
   useEffect(() => { if (!loading && !user) router.push('/login'); }, [user, loading, router]);
 
   const notify = useCallback((msg, kind, undo) => {
@@ -258,15 +278,14 @@ export default function Home({ theme, setTheme }) {
     socket.on('error', (e) => notify((e && e.message) || 'Ошибка сокета', 'err'));
 
     socket.on('message', (msg) => {
-      setRooms((prev) => {
-        if (!prev.some((r) => r.roomId === msg.roomId)) { loadRooms(); return prev; }
-        return prev.map((r) => r.roomId === msg.roomId ? {
-          ...r, lastId: msg.id,
-          lastMessage: { ...msg, preview: msg.text || (msg.imageUrl ? '📷 Фото' : '') },
-          unreadCount: msg.roomId === roomRef.current || Number(msg.userId) === Number(user.id)
-            ? 0 : (r.unreadCount || 0) + 1,
-        } : r).sort((a, b) => b.lastId - a.lastId);
-      });
+      if (!roomsRef.current.some((r) => r.roomId === msg.roomId)) loadRooms();
+      setRooms((prev) => prev.map((r) => r.roomId === msg.roomId ? {
+        ...r, lastId: msg.id,
+        lastMessage: { ...msg, preview: msg.text || (msg.imageUrl ? '📷 Фото' : '') },
+        unreadCount: msg.roomId === roomRef.current || Number(msg.userId) === Number(user.id)
+          ? 0 : (r.unreadCount || 0) + 1,
+      } : r).sort((a, b) => b.lastId - a.lastId));
+
       if (msg.roomId !== roomRef.current) {
         if (Number(msg.userId) !== Number(user.id) && soundRef.current) blip('in', volRef.current);
         return;
@@ -324,10 +343,32 @@ export default function Home({ theme, setTheme }) {
       else if (roomModal) setRoomModal(false);
       else if (drawer) setDrawer(false);
       else if (editing) setEditing(null);
+      else if (sideOpen) setSideOpen(false);
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [lightbox, picker, roomModal, drawer, editing]);
+  }, [lightbox, picker, roomModal, drawer, editing, sideOpen]);
+
+  const visibleRooms = useMemo(() => rooms.filter((r) => {
+    if (filter === 'unread') return r.unreadCount > 0;
+    if (filter === 'dm') return r.type === 'dm';
+    if (filter === 'rooms') return r.type === 'room';
+    return true;
+  }), [rooms, filter]);
+
+  const active = rooms.find((r) => r.roomId === currentRoom);
+  const title = active ? active.title : currentRoom;
+  const peerOnline = active && active.type === 'dm' ? online.includes(Number(active.peer?.id)) : false;
+  const media = useMemo(() => messages.filter((m) => m.imageUrl && !m.deleted), [messages]);
+  const totalUnread = rooms.reduce((s, r) => s + (r.unreadCount || 0), 0);
+  const subtitle = typing.length
+    ? `${typing.join(', ')} печатает…`
+    : active?.type === 'dm' ? (peerOnline ? 'в сети' : 'не в сети') : 'Общая комната';
+
+  const toggleSide = () => {
+    if (typeof window !== 'undefined' && window.innerWidth <= 900) setSideOpen((o) => !o);
+    else setSideCollapsed((c) => !c);
+  };
 
   const openRoom = useCallback(async (roomId) => {
     setCurrentRoom(roomId);
@@ -410,12 +451,11 @@ export default function Home({ theme, setTheme }) {
       setUploading(false);
     }
 
-    const optimistic = {
+    setMessages((p) => [...p, {
       id: clientId, clientId, roomId: currentRoom, userId: user.id, username: user.username,
       text: body || (imageUrl ? '📷 Фото' : ''), imageUrl, deleted: 0, editedAt: null,
       createdAt: new Date().toISOString(), pending: true,
-    };
-    setMessages((p) => [...p, optimistic]);
+    }]);
     socketRef.current.emit('sendMessage', { roomId: currentRoom, text: body, imageUrl, clientId });
     socketRef.current.emit('stopTyping', { roomId: currentRoom });
     setText(''); setPending(null);
@@ -458,7 +498,7 @@ export default function Home({ theme, setTheme }) {
   const exportChat = () => {
     const lines = messages.map((m) => {
       const stamp = new Date(m.createdAt).toLocaleString('ru-RU');
-      const body = m.deleted ? '[удалено]' : [m.text, m.imageUrl ? `${location.origin}${m.imageUrl}` : ''].filter(Boolean).join(' ');
+      const body = m.deleted ? '[удалено]' : [m.text, m.imageUrl ? `${window.location.origin}${m.imageUrl}` : ''].filter(Boolean).join(' ');
       return `[${stamp}] ${m.username}: ${body}`;
     });
     const head = `Chat T2020 — ${active?.type === 'dm' ? '' : '#'}${title}\nЭкспорт: ${new Date().toLocaleString('ru-RU')}\n\n`;
@@ -483,19 +523,6 @@ export default function Home({ theme, setTheme }) {
     setPreviews(DEFAULTS.previews);
   };
 
-  const visibleRooms = useMemo(() => rooms.filter((r) => {
-    if (filter === 'unread') return r.unreadCount > 0;
-    if (filter === 'dm') return r.type === 'dm';
-    if (filter === 'rooms') return r.type === 'room';
-    return true;
-  }), [rooms, filter]);
-
-  const active = rooms.find((r) => r.roomId === currentRoom);
-  const title = active ? active.title : currentRoom;
-  const peerOnline = active && active.type === 'dm' ? online.includes(Number(active.peer?.id)) : false;
-  const media = useMemo(() => messages.filter((m) => m.imageUrl && !m.deleted), [messages]);
-  const totalUnread = rooms.reduce((s, r) => s + (r.unreadCount || 0), 0);
-
   if (loading || !user) return <div className="t2-center"><div className="t2-spin" /></div>;
 
   return (
@@ -510,7 +537,32 @@ export default function Home({ theme, setTheme }) {
       </Head>
       <div className="t2-bg" /><div className="t2-grain" />
 
-      <header className="t2-top">
+      <header className="t2-bar">
+        <button className="t2-iconbtn t2-burger" onClick={toggleSide}
+          title={totalUnread ? `Непрочитанных: ${totalUnread}` : 'Список чатов'}
+          aria-label={`Список чатов${totalUnread ? `, непрочитанных: ${totalUnread}` : ''}`}>
+          <span aria-hidden="true">☰</span>
+          {totalUnread > 0 ? <b className="t2-burger-badge">{totalUnread > 99 ? '99+' : totalUnread}</b> : null}
+        </button>
+
+        <div className="t2-bar-title">
+          <Avatar name={title} size="sm" live={peerOnline} />
+          <div className="t2-bar-text">
+            <h1>{active?.type === 'dm' ? '' : '# '}{title}</h1>
+            <div className="t2-bar-sub">{subtitle}</div>
+          </div>
+        </div>
+
+        <span className={`t2-conn ${connected ? 'on' : 'off'}`} title={connected ? 'Соединение активно' : 'Нет соединения'}>
+          <i className="t2-dot" /><span>{connected ? 'Online' : 'Offline'}</span>
+        </span>
+
+        <button className="t2-iconbtn" onClick={() => setSound((s) => !s)}
+          title={sound ? 'Выключить звук' : 'Включить звук'} aria-label="Звук сообщений">
+          {sound ? '🔊' : '🔇'}
+        </button>
+        <button className="t2-iconbtn t2-wide" onClick={() => setDrawer((d) => !d)} title="Информация и медиа">ℹ️</button>
+
         <AppMenu
           user={user} logout={logout} connected={connected} unread={totalUnread}
           roomsCount={rooms.length} onlineCount={online.length}
@@ -522,20 +574,13 @@ export default function Home({ theme, setTheme }) {
           onRefresh={loadRooms} onExport={exportChat}
           onClearCache={() => previewCache.clear()}
           onTestSound={() => blip('in', volume)}
-          onReset={resetSettings} notify={notify}
+          onReset={resetSettings}
+          onOpenInfo={() => setDrawer(true)}
+          notify={notify}
         />
-        <span className={`t2-pill t2-conn ${connected ? 'on' : 'off'}`}>
-          <i className="t2-dot" /><span>{connected ? 'Online' : 'Offline'}</span>
-        </span>
-        <div className="t2-spacer" />
-        <button className="t2-iconbtn" onClick={() => setSound((s) => !s)}
-          title={sound ? 'Выключить звук' : 'Включить звук'} aria-label="Звук">
-          {sound ? '🔊' : '🔇'}
-        </button>
-        <button className="t2-iconbtn" onClick={() => setDrawer((d) => !d)} title="Информация и медиа">ℹ️</button>
       </header>
 
-      <div className="t2-body">
+      <div className={`t2-body${sideCollapsed ? ' side-collapsed' : ''}`}>
         <aside className={`t2-side${sideOpen ? ' open' : ''}`}>
           <div className="t2-search">
             <div className="t2-field">
@@ -598,25 +643,12 @@ export default function Home({ theme, setTheme }) {
         </aside>
 
         <main className="t2-chat">
-          <div className="t2-chead">
-            <button className="t2-iconbtn t2-back" onClick={() => setSideOpen(true)}>☰</button>
-            <Avatar name={title} live={peerOnline} />
-            <div style={{ flex: 1, minWidth: 0 }}>
-              <h2>{active?.type === 'dm' ? '' : '# '}{title}</h2>
-              <div className="t2-sub">
-                {typing.length ? `${typing.join(', ')} печатает…`
-                  : active?.type === 'dm' ? (peerOnline ? 'в сети' : 'не в сети')
-                  : 'Общая комната'}
-              </div>
-            </div>
-          </div>
-
           <div className="t2-msgs t2-scroll">
             {loadingMsgs ? <><div className="t2-skel" /><div className="t2-skel" /><div className="t2-skel" /></> : null}
             {!loadingMsgs && messages.length === 0 ? (
               <div className="t2-welcome">
                 <div>
-                  <h1>Начните разговор</h1>
+                  <h2>Начните разговор</h2>
                   <p>Отправьте сообщение, фото из галереи или снимок с камеры — ссылка автоматически превратится в карточку с заголовком и картинкой.</p>
                 </div>
               </div>
@@ -668,9 +700,11 @@ export default function Home({ theme, setTheme }) {
             <div ref={endRef} />
           </div>
 
-          <div className="t2-typing">
-            {typing.length ? <><b>{typing.join(', ')}</b> печатает<span className="t2-dots"><span /><span /><span /></span></> : null}
-          </div>
+          {typing.length ? (
+            <div className="t2-typing">
+              <b>{typing.join(', ')}</b> печатает<span className="t2-dots"><span /><span /><span /></span>
+            </div>
+          ) : null}
 
           <div className="t2-composer">
             {pending ? (
@@ -702,10 +736,10 @@ export default function Home({ theme, setTheme }) {
           <header><h3>{active?.type === 'dm' ? 'Диалог' : 'Комната'}</h3>
             <button className="t2-iconbtn" onClick={() => setDrawer(false)}>✕</button></header>
           <div className="t2-scroll">
-            <div style={{ display: 'flex', gap: 12, alignItems: 'center', marginBottom: 14 }}>
+            <div className="t2-drawer-hero">
               <Avatar name={title} live={peerOnline} />
-              <div><div style={{ fontWeight: 800 }}>{title}</div>
-                <div style={{ fontSize: 12.5, color: 'var(--ink2)' }}>{active?.type === 'dm' ? (peerOnline ? 'в сети' : 'не в сети') : 'общая комната'}</div></div>
+              <div><div className="t2-drawer-name">{title}</div>
+                <div className="t2-drawer-note">{active?.type === 'dm' ? (peerOnline ? 'в сети' : 'не в сети') : 'общая комната'}</div></div>
             </div>
             <div className="t2-kv"><b>Сообщений загружено</b><span>{messages.length}</span></div>
             <div className="t2-kv"><b>Медиа</b><span>{media.length}</span></div>
@@ -724,7 +758,7 @@ export default function Home({ theme, setTheme }) {
         <div className="t2-modal" onClick={(e) => { if (e.target === e.currentTarget) setPicker(false); }}>
           <div className="t2-card">
             <header><h3>Новый диалог</h3><button className="t2-iconbtn" onClick={() => setPicker(false)}>✕</button></header>
-            <div style={{ padding: '12px 18px 0' }}>
+            <div className="t2-card-search">
               <div className="t2-field"><span>🔍</span>
                 <input autoFocus value={userQuery} onChange={(e) => setUserQuery(e.target.value)} placeholder="Найти пользователя…" /></div>
             </div>
@@ -747,13 +781,11 @@ export default function Home({ theme, setTheme }) {
         <div className="t2-modal" onClick={(e) => { if (e.target === e.currentTarget) setRoomModal(false); }}>
           <div className="t2-card">
             <header><h3>Новая комната</h3><button className="t2-iconbtn" onClick={() => setRoomModal(false)}>✕</button></header>
-            <div style={{ padding: 18 }}>
+            <div className="t2-card-pad">
               <div className="t2-field"><span>#</span>
                 <input autoFocus value={newRoom} onChange={(e) => setNewRoom(e.target.value)}
                   onKeyDown={(e) => { if (e.key === 'Enter') createRoom(); }} placeholder="family-photos" /></div>
-              <p style={{ fontSize: 12.5, color: 'var(--ink2)', lineHeight: 1.6 }}>
-                Латиница, цифры и дефис. Комната открыта всем участникам чата.
-              </p>
+              <p className="t2-note">Латиница, цифры и дефис. Комната открыта всем участникам чата.</p>
             </div>
             <footer><button className="t2-btn primary" onClick={createRoom}>Создать</button>
               <button className="t2-btn ghost" onClick={() => setRoomModal(false)}>Отмена</button></footer>
