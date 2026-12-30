@@ -1,5 +1,6 @@
-// Запуск на сервере: node scripts/migrate-features.js
 require('dotenv').config();
+const fsp = require('fs/promises');
+const path = require('path');
 const mysql = require('mysql2/promise');
 
 (async () => {
@@ -12,23 +13,20 @@ const mysql = require('mysql2/promise');
     database: db,
   });
 
-  const hasCol = async (t, col) => {
+  const has = async (t, col) => {
     const [r] = await c.execute(
       'SELECT COUNT(*) n FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND COLUMN_NAME=?',
       [db, t, col]
     );
     return r[0].n > 0;
   };
-  const addCol = async (t, col, ddl) => {
-    if (!(await hasCol(t, col))) {
-      await c.query(`ALTER TABLE \`${t}\` ADD COLUMN ${ddl}`);
-      console.log('＋', t, col);
-    }
+  const add = async (t, col, ddl) => {
+    if (!(await has(t, col))) { await c.query(`ALTER TABLE \`${t}\` ADD COLUMN ${ddl}`); console.log('+', t, col); }
   };
 
-  await addCol('messages', 'image_url', 'image_url VARCHAR(255) DEFAULT NULL');
-  await addCol('messages', 'deleted', 'deleted TINYINT(1) NOT NULL DEFAULT 0');
-  await addCol('messages', 'edited_at', 'edited_at DATETIME DEFAULT NULL');
+  await add('messages', 'image_url', 'image_url VARCHAR(255) DEFAULT NULL');
+  await add('messages', 'deleted', 'deleted TINYINT(1) NOT NULL DEFAULT 0');
+  await add('messages', 'edited_at', 'edited_at DATETIME DEFAULT NULL');
 
   await c.query(`CREATE TABLE IF NOT EXISTS room_members (
     room_id VARCHAR(64) NOT NULL,
@@ -50,6 +48,9 @@ const mysql = require('mysql2/promise');
     fetched_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
   ) ENGINE=InnoDB`);
 
-  console.log('✅ Миграция завершена');
+  const dir = path.join(process.cwd(), 'uploads');
+  await fsp.mkdir(dir, { recursive: true });
+  console.log('uploads:', dir);
+  console.log('✅ Готово');
   await c.end();
 })().catch((e) => { console.error(e); process.exit(1); });

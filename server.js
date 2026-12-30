@@ -1,8 +1,8 @@
-const path = require('path');
-require('dotenv').config({ path: path.resolve(__dirname, '.env'), override: true });
-
 require('dotenv').config();
 const { createServer } = require('http');
+const fs = require('fs');
+const fsp = require('fs/promises');
+const path = require('path');
 const next = require('next');
 const { Server } = require('socket.io');
 const mysql = require('mysql2/promise');
@@ -12,12 +12,91 @@ const dev = process.env.NODE_ENV !== 'production';
 const app = next({ dev });
 const handle = app.getRequestHandler();
 const JWT_SECRET = process.env.JWT_SECRET || 'your-super-secret-key-change-in-production';
+const UPLOAD_ROOT = path.join(process.cwd(), 'uploads');
 
+const MIME = { '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp' };
 const isDm = (r) => /^dm-\d+-\d+$/.test(String(r || ''));
 const dmParts = (r) => {
   const m = /^dm-(\d+)-(\d+)$/.exec(String(r || ''));
   return m ? [Number(m[1]), Number(m[2])] : [];
 };
+
+async function serveUpload(req, res, urlPath) {
+  let rel = '';
+  try { rel = decodeURIComponent(urlPath.replace(/^\/uploads\/?/, '')); } catch (e) { rel = ''; }
+  if (!rel || rel.includes('..') || !/^[A-Za-z0-9._/-]+$/.test(rel)) {
+    res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' }).end('Bad path');
+    return;
+  }
+  const abs = path.join(UPLOAD_ROOT, rel);
+  if (!abs.startsWith(UPLOAD_ROOT + path.sep)) {
+    res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' }).end('Forbidden');
+    return;
+  }
+  try {
+    const st = await fsp.stat(abs);
+    if (!st.isFile()) throw new Error('not a file');
+    const type = MIME[path.extname(abs).toLowerCase()] || 'application/octet-stream';
+    const etag = `W/"${st.size}-${Math.round(st.mtimeMs)}"`;
+    if (req.headers['if-none-match'] === etag) { res.writeHead(304).end(); return; }
+    res.writeHead(200, {
+      'Content-Type': type,
+      'Content-Length': st.size,
+      'Cache-Control': 'public, max-age=31536000, immutable',
+      ETag: etag,
+      'X-Content-Type-Options': 'nosniff',
+    });
+    if (req.method === 'HEAD') { res.end(); return; }
+    const stream = fs.createReadStream(abs);
+    stream.on('error', () => { try { res.destroy(); } catch (e) {} });
+    stream.pipe(res);
+  } catch (e) {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }).end('Not found');
+  }
+}
+
+async function ensureSchema(pool) {
+  const db = process.env.MYSQL_DB || 'chat_db';
+  const has = async (t, c) => {
+    const [r] = await pool.execute(
+      'SELECT COUNT(*) n FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND COLUMN_NAME=?',
+      [db, t, c]
+    );
+    return r[0].n > 0;
+  };
+  if (!(await has('messages', 'image_url'))) {
+    await pool.query('ALTER TABLE messages ADD COLUMN image_url VARCHAR(255) DEFAULT NULL');
+    console.log('schema: + messages.image_url');
+  }
+  if (!(await has('messages', 'deleted'))) {
+    await pool.query('ALTER TABLE messages ADD COLUMN deleted TINYINT(1) NOT NULL DEFAULT 0');
+    console.log('schema: + messages.deleted');
+  }
+  if (!(await has('messages', 'edited_at'))) {
+    await pool.query('ALTER TABLE messages ADD COLUMN edited_at DATETIME DEFAULT NULL');
+    console.log('schema: + messages.edited_at');
+  }
+  await pool.query(`CREATE TABLE IF NOT EXISTS room_members (
+    room_id VARCHAR(64) NOT NULL,
+    user_id BIGINT UNSIGNED NOT NULL,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (room_id, user_id),
+    INDEX idx_user (user_id),
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  ) ENGINE=InnoDB`);
+  await pool.query(`CREATE TABLE IF NOT EXISTS link_previews (
+    url_hash CHAR(32) PRIMARY KEY,
+    url VARCHAR(1000) NOT NULL,
+    title VARCHAR(300) DEFAULT NULL,
+    description VARCHAR(600) DEFAULT NULL,
+    image VARCHAR(1000) DEFAULT NULL,
+    site_name VARCHAR(120) DEFAULT NULL,
+    ok TINYINT(1) NOT NULL DEFAULT 1,
+    fetched_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+  ) ENGINE=InnoDB`);
+  await fsp.mkdir(UPLOAD_ROOT, { recursive: true });
+  console.log(`uploads: ${UPLOAD_ROOT}`);
+}
 
 app.prepare().then(async () => {
   const pool = mysql.createPool({
@@ -30,6 +109,8 @@ app.prepare().then(async () => {
     connectionLimit: 100,
     charset: 'utf8mb4',
   });
+
+  try { await ensureSchema(pool); } catch (e) { console.error('ensureSchema warning:', e.message); }
 
   const canAccess = async (userId, roomId) => {
     if (!roomId || typeof roomId !== 'string' || roomId.length > 64) return false;
@@ -45,13 +126,17 @@ app.prepare().then(async () => {
     return [...new Set(['general', ...pub.map((r) => r.roomId), ...dm.map((r) => r.roomId)])];
   };
 
-  const server = createServer((req, res) => handle(req, res));
+  const server = createServer((req, res) => {
+    const urlPath = String(req.url || '').split('?')[0];
+    if (urlPath.startsWith('/uploads/')) { serveUpload(req, res, urlPath); return; }
+    handle(req, res);
+  });
+
   const io = new Server(server, { path: '/socket.io', cors: { origin: '*' }, maxHttpBufferSize: 1e6 });
 
   global.__io = io;
   const online = new Map();
   global.__onlineUsers = online;
-
   const broadcastPresence = () => io.emit('presence', { online: [...online.keys()].map(Number) });
 
   io.use((socket, nxt) => {
@@ -75,9 +160,7 @@ app.prepare().then(async () => {
       const rooms = await userRooms(user.id);
       rooms.forEach((r) => socket.join(r));
       socket.emit('roomsReady', { rooms });
-    } catch (e) {
-      console.error('auto-join error:', e);
-    }
+    } catch (e) { console.error('auto-join error:', e); }
 
     if (socket.data.isWeb) {
       online.set(user.id, (online.get(user.id) || 0) + 1);

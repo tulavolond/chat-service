@@ -1,12 +1,40 @@
-import fs from 'fs/promises';
+import fsp from 'fs/promises';
 import path from 'path';
 import crypto from 'crypto';
-import pool from '../../lib/db';
 import { verifyToken } from '../../lib/auth';
 
-export const config = { api: { bodyParser: { sizeLimit: '12mb' } } };
+export const config = { api: { bodyParser: false } };
 
-const EXT = { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp' };
+const MAX = 8 * 1024 * 1024;
+
+function sniff(buf) {
+  if (buf.length > 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return { ext: '.jpg', mime: 'image/jpeg' };
+  if (buf.length > 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return { ext: '.png', mime: 'image/png' };
+  if (buf.length > 12 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') return { ext: '.webp', mime: 'image/webp' };
+  return null;
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    let done = false;
+    req.on('data', (c) => {
+      if (done) return;
+      size += c.length;
+      if (size > MAX) {
+        done = true;
+        reject(Object.assign(new Error('too large'), { code: 'TOO_LARGE' }));
+        req.resume();
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => { if (!done) { done = true; resolve(Buffer.concat(chunks)); } });
+    req.on('error', (e) => { if (!done) { done = true; reject(e); } });
+    req.on('aborted', () => { if (!done) { done = true; reject(new Error('aborted')); } });
+  });
+}
 
 export default async function handler(req, res) {
   if (req.method !== 'POST') {
@@ -15,28 +43,29 @@ export default async function handler(req, res) {
   }
   const h = req.headers.authorization;
   if (!h || !h.startsWith('Bearer ')) return res.status(401).json({ error: 'Токен не предоставлен' });
-  const decoded = verifyToken(h.substring(7));
-  if (!decoded) return res.status(401).json({ error: 'Невалидный токен' });
+  if (!verifyToken(h.substring(7))) return res.status(401).json({ error: 'Невалидный токен' });
+
+  const declared = Number(req.headers['content-length'] || 0);
+  if (declared > MAX) return res.status(413).json({ error: 'Файл больше 8 МБ' });
 
   try {
-    const dataUrl = String((req.body && req.body.dataUrl) || '');
-    const m = /^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=\s]+)$/.exec(dataUrl);
-    if (!m) return res.status(400).json({ error: 'Ожидается изображение JPEG, PNG или WebP' });
-
-    const buf = Buffer.from(m[2], 'base64');
+    const buf = await readBody(req);
     if (!buf.length) return res.status(400).json({ error: 'Пустой файл' });
-    if (buf.length > 8 * 1024 * 1024) return res.status(413).json({ error: 'Файл больше 8 МБ' });
+
+    const kind = sniff(buf);
+    if (!kind) return res.status(415).json({ error: 'Поддерживаются только JPEG, PNG и WebP' });
 
     const now = new Date();
     const ym = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
-    const name = crypto.randomBytes(16).toString('hex') + EXT[m[1]];
-    const dir = path.join(process.cwd(), 'public', 'uploads', ym);
-    await fs.mkdir(dir, { recursive: true });
-    await fs.writeFile(path.join(dir, name), buf);
+    const name = crypto.randomBytes(16).toString('hex') + kind.ext;
+    const dir = path.join(process.cwd(), 'uploads', ym);
+    await fsp.mkdir(dir, { recursive: true });
+    await fsp.writeFile(path.join(dir, name), buf);
 
-    res.status(200).json({ url: `/uploads/${ym}/${name}`, bytes: buf.length });
+    res.status(200).json({ url: `/uploads/${ym}/${name}`, bytes: buf.length, mime: kind.mime });
   } catch (e) {
+    if (e && e.code === 'TOO_LARGE') return res.status(413).json({ error: 'Файл больше 8 МБ' });
     console.error('upload error:', e);
-    res.status(500).json({ error: 'Не удалось сохранить файл' });
+    res.status(500).json({ error: 'Не удалось сохранить файл на сервере' });
   }
 }
