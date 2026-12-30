@@ -31,23 +31,24 @@ public class ChatForegroundService extends Service {
     private static final String SERVER_URL = "https://chat.t2020.ru";
     private static final String PREFS = "chat_service";
     private static final int FG_ID = 1001;
-    private static final String FG_CHANNEL = "chat_service_v2";
-    private static final String MSG_CHANNEL = "chat_messages_v2";
+    private static final String FG_CHANNEL = "chat_service";
+    private static final String MSG_CHANNEL = "chat_messages";
 
     private Socket socket;
     private long myUserId = -1;
     private int notifId = 2000;
-    private static long lastAuthNotify = 0;
 
     @Override
     public void onCreate() {
         super.onCreate();
         if (Build.VERSION.SDK_INT >= 26) {
             NotificationManager nm = getSystemService(NotificationManager.class);
-            NotificationChannel fg = new NotificationChannel(FG_CHANNEL, "Соединение", NotificationManager.IMPORTANCE_LOW);
+            NotificationChannel fg = new NotificationChannel(
+                    FG_CHANNEL, "Соединение", NotificationManager.IMPORTANCE_MIN);
             fg.setShowBadge(false);
             nm.createNotificationChannel(fg);
-            nm.createNotificationChannel(new NotificationChannel(MSG_CHANNEL, "Сообщения", NotificationManager.IMPORTANCE_HIGH));
+            nm.createNotificationChannel(new NotificationChannel(
+                    MSG_CHANNEL, "Сообщения", NotificationManager.IMPORTANCE_HIGH));
         }
     }
 
@@ -71,7 +72,7 @@ public class ChatForegroundService extends Service {
                 .setContentTitle("Chat T2020")
                 .setContentText("На связи — уведомления включены")
                 .setOngoing(true)
-                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .setPriority(NotificationCompat.PRIORITY_MIN)
                 .build();
         if (Build.VERSION.SDK_INT >= 34) {
             startForeground(FG_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING);
@@ -95,8 +96,8 @@ public class ChatForegroundService extends Service {
             opts.transports = new String[]{"websocket"};
             opts.forceNew = true;
             opts.reconnection = true;
-            opts.reconnectionDelay = 3000;
-            opts.reconnectionDelayMax = 60000;
+            opts.reconnectionDelay = 2000;
+            opts.reconnectionDelayMax = 30000;
             opts.timeout = 20000;
 
             socket = IO.socket(URI.create(SERVER_URL), opts);
@@ -110,12 +111,8 @@ public class ChatForegroundService extends Service {
                 String err = args.length > 0 ? String.valueOf(args[0]) : "";
                 Log.w(TAG, "connect_error: " + err);
                 if (err.contains("Invalid token") || err.contains("Authentication")) {
-                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().remove("token").remove("userId").apply();
-                    long now = System.currentTimeMillis();
-                    if (now - lastAuthNotify > 3600000L) {
-                        lastAuthNotify = now;
-                        showMessageNotification("Chat T2020", "Сессия истекла — откройте приложение и войдите снова");
-                    }
+                    showMessageNotification("Chat T2020",
+                            "Сессия истекла — откройте приложение и войдите снова");
                     stopSelf();
                 }
             });
@@ -127,9 +124,9 @@ public class ChatForegroundService extends Service {
 
     private void handleMessage(JSONObject m) {
         try {
-            if (appInForeground) return;
+            if (appInForeground) return; // приложение открыто — сообщение и так видно
             long userId = m.optLong("userId", -1);
-            if (myUserId != -1 && userId == myUserId) return;
+            if (myUserId != -1 && userId == myUserId) return; // свои сообщения не пушим
             String username = m.optString("username", "Сообщение");
             String text = m.optString("text", "");
             if (text.isEmpty()) return;
