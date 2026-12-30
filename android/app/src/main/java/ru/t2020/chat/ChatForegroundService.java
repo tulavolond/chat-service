@@ -37,6 +37,7 @@ public class ChatForegroundService extends Service {
     private Socket socket;
     private long myUserId = -1;
     private int notifId = 2000;
+    private static long lastAuthNotify = 0;
 
     @Override
     public void onCreate() {
@@ -111,8 +112,17 @@ public class ChatForegroundService extends Service {
                 String err = args.length > 0 ? String.valueOf(args[0]) : "";
                 Log.w(TAG, "connect_error: " + err);
                 if (err.contains("Invalid token") || err.contains("Authentication")) {
-                    showMessageNotification("Chat T2020",
-                            "Сессия истекла — откройте приложение и войдите снова");
+                    // Токен устарел: стираем его, чтобы сервис не пытался
+                    // подключаться со старым токеном при каждом перезапуске.
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                            .remove("token").remove("userId").apply();
+                    // Уведомление показываем не чаще раза в час — без спама.
+                    long now = System.currentTimeMillis();
+                    if (now - lastAuthNotify > 3600000L) {
+                        lastAuthNotify = now;
+                        showMessageNotification("Chat T2020",
+                                "Сессия истекла — откройте приложение и войдите снова");
+                    }
                     stopSelf();
                 }
             });
