@@ -2,8 +2,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/router';
 import Head from 'next/head';
 import { io } from 'socket.io-client';
+import { Capacitor, registerPlugin } from '@capacitor/core';
 import { useAuth } from '../lib/auth-context';
 import AppMenu from '../components/AppMenu';
+
+const ChatService = registerPlugin('ChatService');
 
 const URL_RE = /(https?:\/\/[^\s<>"']+)/i;
 const previewCache = new Map();
@@ -518,6 +521,23 @@ export default function Home({ theme, setTheme }) {
     }
   };
 
+  const openCamera = async () => {
+    if (!Capacitor.isNativePlatform()) { camRef.current?.click(); return; }
+    try {
+      const r = await ChatService.takePhoto();
+      if (!r || !r.base64) return;
+      const bin = atob(r.base64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      const file = new File([bytes], `camera-${Date.now()}.jpg`, { type: r.mime || 'image/jpeg' });
+      await pickImage(file);
+    } catch (e) {
+      const msg = String((e && e.message) || e || '');
+      if (/cancel/i.test(msg)) return;
+      notify('Камера: ' + msg, 'err');
+    }
+  };
+
   const send = async () => {
     const body = text.trim();
     if ((!body && !pending) || !socketRef.current || !connected) return;
@@ -810,7 +830,7 @@ export default function Home({ theme, setTheme }) {
             ) : null}
             <div className="t2-inputrow">
               <button className="t2-iconbtn" title="Фото из галереи" onClick={() => fileRef.current?.click()} disabled={uploading}>🖼</button>
-              <button className="t2-iconbtn" title="Снять камерой" onClick={() => camRef.current?.click()} disabled={uploading}>📷</button>
+              <button className="t2-iconbtn" title="Снять камерой" onClick={openCamera} disabled={uploading}>📷</button>
               <textarea ref={taRef} className="t2-textarea t2-scroll" rows={1} value={text} onChange={onType}
                 onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } }}
                 onPaste={(e) => { const f = [...(e.clipboardData?.files || [])].find((x) => /^image\//.test(x.type)); if (f) { e.preventDefault(); pickImage(f); } }}
