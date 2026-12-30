@@ -110,7 +110,7 @@ export default function ImageViewer({ src, onClose, notify }) {
         <span className="pct">{Math.round(scale * 100)}%</span>
         <button onClick={() => apply(scale + 0.5, pos.x, pos.y)} title="Увеличить">＋</button>
         <button onClick={() => apply(1, 0, 0)} title="Сбросить">⟲</button>
-        <button className="dl" onClick={download} disabled={saving}>{saving ? '…' : '⬇ Скачать'}</button>
+        <button className="dl" onClick={download} disabled={saving}>{saving ? '…' : '📥'}</button>
         <button onClick={onClose} title="Закрыть">✕</button>
       </div>
 
