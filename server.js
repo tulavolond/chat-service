@@ -64,6 +64,10 @@ async function ensureSchema(pool) {
     );
     return r[0].n > 0;
   };
+    if (!(await has('messages', 'image_full_url'))) {
+    await pool.query('ALTER TABLE messages ADD COLUMN image_full_url VARCHAR(255) DEFAULT NULL');
+    console.log('schema: + messages.image_full_url');
+  }
   if (!(await has('messages', 'image_url'))) {
     await pool.query('ALTER TABLE messages ADD COLUMN image_url VARCHAR(255) DEFAULT NULL');
     console.log('schema: + messages.image_url');
@@ -192,21 +196,24 @@ app.prepare().then(async () => {
 
     socket.on('sendMessage', async (payload) => {
       try {
-        const { roomId, text, imageUrl, clientId } = payload || {};
+        const { roomId, text, imageUrl, imageFullUrl, clientId } = payload || {};
         const clean = String(text || '').slice(0, 4000).trim();
+        const RE = /^\/uploads\/\d{4}-\d{2}\/[a-f0-9]{32}\.(jpg|png|webp)$/;
         let img = imageUrl ? String(imageUrl).slice(0, 255) : null;
-        if (img && !/^\/uploads\/\d{4}-\d{2}\/[a-f0-9]{32}\.(jpg|png|webp)$/.test(img)) img = null;
+        if (img && !RE.test(img)) img = null;
+        let full = imageFullUrl ? String(imageFullUrl).slice(0, 255) : null;
+        if (full && !RE.test(full)) full = null;
         if (!(await canAccess(user.id, roomId))) return socket.emit('error', { message: 'Нет доступа к комнате' });
         if (!clean && !img) return socket.emit('error', { message: 'Пустое сообщение' });
 
         const stored = clean || (img ? '📷 Фото' : '');
         const [r] = await pool.execute(
-          'INSERT INTO messages (room_id, user_id, username, text, image_url) VALUES (?,?,?,?,?)',
-          [roomId, user.id, user.username, stored, img]
+          'INSERT INTO messages (room_id, user_id, username, text, image_url, image_full_url) VALUES (?,?,?,?,?,?)',
+          [roomId, user.id, user.username, stored, img, full]
         );
         io.to(roomId).emit('message', {
           id: r.insertId, roomId, userId: user.id, username: user.username,
-          text: stored, imageUrl: img, deleted: 0, editedAt: null,
+          text: stored, imageUrl: img, imageFullUrl: full, deleted: 0, editedAt: null,
           createdAt: new Date().toISOString(), clientId: clientId || null,
         });
       } catch (err) {
@@ -239,7 +246,7 @@ app.prepare().then(async () => {
     socket.on('restoreMessage', async ({ id } = {}) => {
       try {
         const [rows] = await pool.execute(
-          'SELECT id, room_id AS roomId, user_id AS userId, username, text, image_url AS imageUrl, created_at AS createdAt, edited_at AS editedAt FROM messages WHERE id=?',
+          'SELECT id, room_id AS roomId, user_id AS userId, username, text, image_url AS imageUrl, image_full_url AS imageFullUrl, created_at AS createdAt, edited_at AS editedAt FROM messages WHERE id=?',
           [id]
         );
         if (!rows.length || Number(rows[0].userId) !== user.id) return;

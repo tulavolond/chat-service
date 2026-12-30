@@ -5,6 +5,8 @@ import { io } from 'socket.io-client';
 import { Capacitor, registerPlugin } from '@capacitor/core';
 import { useAuth } from '../lib/auth-context';
 import AppMenu from '../components/AppMenu';
+import ImageViewer from '../components/ImageViewer';
+import UpdatePrompt from '../components/UpdatePrompt';
 
 const ChatService = registerPlugin('ChatService');
 
@@ -510,10 +512,15 @@ export default function Home({ theme, setTheme }) {
     try {
       const { blob, width, height } = await prepareImage(file);
       if (pendingRef.current?.preview) URL.revokeObjectURL(pendingRef.current.preview);
-      const p = { blob, preview: URL.createObjectURL(blob), name: file.name || 'photo.jpg', size: blob.size, width, height };
+      const original = file.size <= 20 * 1024 * 1024 ? file : null;
+      const p = {
+        blob, original, preview: URL.createObjectURL(blob),
+        name: file.name || 'photo.jpg', size: blob.size,
+        origSize: original ? original.size : 0, width, height,
+      };
       pendingRef.current = p;
       setPending(p);
-      notify(`Фото готово: ${width}×${height}, ${kb(blob.size)}`);
+      notify(original ? `Фото готово · оригинал ${kb(original.size)}` : `Фото готово: ${width}×${height}, ${kb(blob.size)}`);
     } catch (e) {
       notify((e && e.message) || 'Не удалось обработать фото', 'err');
     } finally {
@@ -538,24 +545,34 @@ export default function Home({ theme, setTheme }) {
     }
   };
 
-  const send = async () => {
+    const send = async () => {
     const body = text.trim();
     if ((!body && !pending) || !socketRef.current || !connected) return;
     const clientId = `c${Date.now()}${Math.random().toString(16).slice(2, 8)}`;
     let imageUrl = null;
+    let imageFullUrl = null;
     const attach = pendingRef.current;
 
     if (attach) {
+      const hasOrig = !!attach.original;
       setUploading(true);
       setUploadPct(0);
       try {
-        const d = await uploadBlob(attach.blob, setUploadPct);
-        imageUrl = d.url;
+        const d1 = await uploadBlob(attach.blob, (p) => setUploadPct(hasOrig ? Math.round(p / 2) : p));
+        imageUrl = d1.url;
       } catch (e) {
         setUploading(false);
         setUploadPct(0);
         notify((e && e.message) || 'Не удалось загрузить фото', 'err');
         return;
+      }
+      if (hasOrig) {
+        try {
+          const d2 = await uploadBlob(attach.original, (p) => setUploadPct(50 + Math.round(p / 2)));
+          imageFullUrl = d2.url;
+        } catch (e) {
+          imageFullUrl = null;
+        }
       }
       setUploading(false);
       setUploadPct(0);
@@ -563,10 +580,10 @@ export default function Home({ theme, setTheme }) {
 
     setMessages((p) => [...p, {
       id: clientId, clientId, roomId: currentRoom, userId: user.id, username: user.username,
-      text: body || (imageUrl ? '📷 Фото' : ''), imageUrl, deleted: 0, editedAt: null,
+      text: body || (imageUrl ? '📷 Фото' : ''), imageUrl, imageFullUrl, deleted: 0, editedAt: null,
       createdAt: new Date().toISOString(), pending: true,
     }]);
-    socketRef.current.emit('sendMessage', { roomId: currentRoom, text: body, imageUrl, clientId });
+    socketRef.current.emit('sendMessage', { roomId: currentRoom, text: body, imageUrl, imageFullUrl, clientId });
     socketRef.current.emit('stopTyping', { roomId: currentRoom });
     setText('');
     clearPending();
@@ -574,7 +591,7 @@ export default function Home({ theme, setTheme }) {
     if (soundRef.current) blip('out', volRef.current);
     setTimeout(() => {
       setMessages((p) => p.map((m) => (m.clientId === clientId && m.pending ? { ...m, failed: true, pending: false } : m)));
-    }, 15000);
+    }, 20000);
   };
 
   const onType = (e) => {
@@ -786,7 +803,7 @@ export default function Home({ theme, setTheme }) {
                         </div>
                       ) : (
                         <>
-                          {m.imageUrl ? <ChatImage src={m.imageUrl} onOpen={setLightbox} /> : null}
+                          {m.imageUrl ? <ChatImage src={m.imageUrl} onOpen={() => setLightbox(m.imageFullUrl || m.imageUrl)} /> : null}
                           {m.text && m.text !== '📷 Фото' ? <RichText text={m.text} /> : (m.imageUrl ? <div className="t2-text">📷 Фото</div> : null)}
                           {link ? <LinkCard url={link[0]} /> : null}
                         </>
@@ -862,7 +879,7 @@ export default function Home({ theme, setTheme }) {
             <div className="t2-kv"><b>В сети сейчас</b><span>{online.length}</span></div>
             <div className="t2-section">Фотографии</div>
             {media.length ? <div className="t2-media">{media.map((m) => (
-              <img key={m.id} src={m.imageUrl} alt="" onClick={() => setLightbox(m.imageUrl)}
+              <img key={m.id} src={m.imageUrl} alt="" onClick={() => setLightbox(m.imageFullUrl || m.imageUrl)}
                 onError={(e) => { e.currentTarget.style.opacity = '.25'; }} />))}</div>
               : <div className="t2-empty">Пока нет фото в этом чате.</div>}
             <div className="t2-section">Переписка</div>
@@ -910,15 +927,9 @@ export default function Home({ theme, setTheme }) {
         </div>
       ) : null}
 
-      {lightbox ? (
-        <div className="t2-lightbox" onClick={() => setLightbox(null)}>
-          <div className="t2-lb-bar">
-            <a className="t2-pill" href={lightbox} download onClick={(e) => e.stopPropagation()}>⬇ Скачать</a>
-            <button className="t2-pill" onClick={() => setLightbox(null)}>✕ Закрыть</button>
-          </div>
-          <img src={lightbox} alt="" onClick={(e) => e.stopPropagation()} />
-        </div>
-      ) : null}
+      {lightbox ? <ImageViewer src={lightbox} onClose={() => setLightbox(null)} notify={notify} /> : null}
+
+      <UpdatePrompt notify={notify} />
 
       {toast ? (
         <div className={`t2-toast${toast.kind === 'err' ? ' err' : ''}`}>

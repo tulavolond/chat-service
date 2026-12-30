@@ -14,11 +14,15 @@ async function cols() {
 
 function selectOf(set) {
   const hasImg = set.has('image_url');
+  const hasFull = set.has('image_full_url');
   const hasDel = set.has('deleted');
   const hasEdit = set.has('edited_at');
+  const imgExpr = hasImg ? (hasDel ? 'CASE WHEN deleted=1 THEN NULL ELSE image_url END' : 'image_url') : 'NULL';
+  const fullExpr = hasFull ? (hasDel ? 'CASE WHEN deleted=1 THEN NULL ELSE image_full_url END' : 'image_full_url') : 'NULL';
   return `id, room_id AS roomId, user_id AS userId, username,
     ${hasDel ? "CASE WHEN deleted=1 THEN '' ELSE text END" : 'text'} AS text,
-    ${hasImg ? (hasDel ? 'CASE WHEN deleted=1 THEN NULL ELSE image_url END' : 'image_url') : 'NULL'} AS imageUrl,
+    ${imgExpr} AS imageUrl,
+    ${fullExpr} AS imageFullUrl,
     ${hasDel ? 'deleted' : '0'} AS deleted,
     ${hasEdit ? 'edited_at' : 'NULL'} AS editedAt,
     created_at AS createdAt`;

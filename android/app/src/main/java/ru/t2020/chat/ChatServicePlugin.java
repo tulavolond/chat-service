@@ -1,18 +1,28 @@
 package ru.t2020.chat;
 
 import android.Manifest;
+import android.app.Activity;
+import android.content.ActivityNotFoundException;
+import android.content.ClipData;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.Matrix;
+import android.media.ExifInterface;
 import android.net.Uri;
 import android.os.Build;
 import android.os.PowerManager;
+import android.provider.MediaStore;
 import android.provider.Settings;
 import android.util.Base64;
 import android.util.Log;
 
 import androidx.core.content.ContextCompat;
+import androidx.core.content.FileProvider;
 
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
@@ -22,12 +32,19 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.util.List;
 import java.util.concurrent.Executors;
 
 @CapacitorPlugin(name = "ChatService")
 public class ChatServicePlugin extends Plugin {
 
     private static final String PREFS = "chat_service";
+    private static final int MAX_SIDE = 1600;
+
+    private static PluginCall pendingPhotoCall = null;
+    private static File pendingPhotoFile = null;
 
     @PluginMethod
     public void start(PluginCall call) {
@@ -103,6 +120,128 @@ public class ChatServicePlugin extends Plugin {
         call.resolve(ret);
     }
 
+    @PluginMethod
+    public void takePhoto(PluginCall call) {
+        Activity act = getActivity();
+        if (act == null) {
+            call.reject("Приложение не активно — откройте его и повторите");
+            return;
+        }
+        try {
+            File dir = new File(getContext().getCacheDir(), "camera");
+            if (!dir.exists() && !dir.mkdirs()) {
+                call.reject("Не удалось создать временную папку для снимка");
+                return;
+            }
+            File photo = new File(dir, "shot.jpg");
+            if (photo.exists()) photo.delete();
+
+            Uri uri = FileProvider.getUriForFile(getContext(),
+                    getContext().getPackageName() + ".fileprovider", photo);
+
+            Intent intent = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
+            intent.putExtra(MediaStore.EXTRA_OUTPUT, uri);
+            intent.setClipData(ClipData.newRawUri("photo", uri));
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+
+            try {
+                List<ResolveInfo> apps = getContext().getPackageManager()
+                        .queryIntentActivities(intent, PackageManager.MATCH_DEFAULT_ONLY);
+                for (ResolveInfo ri : apps) {
+                    getContext().grantUriPermission(ri.activityInfo.packageName, uri,
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                }
+            } catch (Exception ignored) {}
+
+            pendingPhotoCall = call;
+            pendingPhotoFile = photo;
+            act.startActivityForResult(intent, MainActivity.REQ_CAMERA);
+        } catch (ActivityNotFoundException e) {
+            pendingPhotoCall = null;
+            pendingPhotoFile = null;
+            call.reject("На устройстве нет приложения камеры");
+        } catch (Exception e) {
+            pendingPhotoCall = null;
+            pendingPhotoFile = null;
+            call.reject("Не удалось открыть камеру: " + e.getMessage());
+        }
+    }
+
+    public static void finishPhoto(boolean ok) {
+        PluginCall call = pendingPhotoCall;
+        File file = pendingPhotoFile;
+        pendingPhotoCall = null;
+        pendingPhotoFile = null;
+        if (call == null) return;
+
+        if (!ok || file == null || !file.exists() || file.length() == 0) {
+            call.reject("cancelled");
+            return;
+        }
+
+        try {
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeFile(file.getAbsolutePath(), bounds);
+
+            int sample = 1;
+            int longest = Math.max(bounds.outWidth, bounds.outHeight);
+            while (longest / (sample * 2) >= MAX_SIDE) sample *= 2;
+
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inSampleSize = sample;
+            Bitmap bmp = BitmapFactory.decodeFile(file.getAbsolutePath(), opts);
+            if (bmp == null) {
+                call.reject("Не удалось прочитать снимок");
+                return;
+            }
+
+            int rotation = 0;
+            try {
+                ExifInterface exif = new ExifInterface(file.getAbsolutePath());
+                int o = exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL);
+                if (o == ExifInterface.ORIENTATION_ROTATE_90) rotation = 90;
+                else if (o == ExifInterface.ORIENTATION_ROTATE_180) rotation = 180;
+                else if (o == ExifInterface.ORIENTATION_ROTATE_270) rotation = 270;
+            } catch (Exception ignored) {}
+
+            if (rotation != 0) {
+                Matrix m = new Matrix();
+                m.postRotate(rotation);
+                Bitmap rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.getWidth(), bmp.getHeight(), m, true);
+                if (rotated != bmp) { bmp.recycle(); bmp = rotated; }
+            }
+
+            int w = bmp.getWidth();
+            int h = bmp.getHeight();
+            int big = Math.max(w, h);
+            if (big > MAX_SIDE) {
+                float k = (float) MAX_SIDE / big;
+                Bitmap scaled = Bitmap.createScaledBitmap(bmp,
+                        Math.max(1, Math.round(w * k)), Math.max(1, Math.round(h * k)), true);
+                if (scaled != bmp) { bmp.recycle(); bmp = scaled; }
+            }
+
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            bmp.compress(Bitmap.CompressFormat.JPEG, 88, bos);
+            int fw = bmp.getWidth();
+            int fh = bmp.getHeight();
+            bmp.recycle();
+
+            JSObject ret = new JSObject();
+            ret.put("base64", Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP));
+            ret.put("mime", "image/jpeg");
+            ret.put("width", fw);
+            ret.put("height", fh);
+            ret.put("bytes", bos.size());
+            call.resolve(ret);
+        } catch (Exception e) {
+            call.reject("Не удалось обработать снимок: " + e.getMessage());
+        } finally {
+            try { if (file.exists()) file.delete(); } catch (Exception ignored) {}
+        }
+    }
+
     private SharedPreferences prefs() {
         return getContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
     }
@@ -124,5 +263,93 @@ public class ChatServicePlugin extends Plugin {
         } catch (Exception e) {
             Log.w("ChatServicePlugin", "battery settings unavailable", e);
         }
+    }
+
+    @PluginMethod
+    public void saveImage(PluginCall call) {
+        String url = call.getString("url");
+        if (url == null || url.isEmpty()) { call.reject("url is required"); return; }
+
+        if (Build.VERSION.SDK_INT < 29 && getContext().checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                != PackageManager.PERMISSION_GRANTED) {
+            Activity a = getActivity();
+            if (a != null) a.runOnUiThread(() -> a.requestPermissions(
+                    new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, 1002));
+            call.reject("Разрешите доступ к памяти и нажмите «Скачать» ещё раз");
+            return;
+        }
+
+        Context app = getContext().getApplicationContext();
+        Executors.newSingleThreadExecutor().execute(() -> {
+            java.net.HttpURLConnection c = null;
+            try {
+                String name = url.substring(url.lastIndexOf('/') + 1);
+                int q = name.indexOf('?');
+                if (q >= 0) name = name.substring(0, q);
+                if (!name.matches("[A-Za-z0-9._-]+")) name = "photo-" + System.currentTimeMillis() + ".jpg";
+                String mime = name.endsWith(".png") ? "image/png"
+                        : name.endsWith(".webp") ? "image/webp" : "image/jpeg";
+
+                c = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+                c.setConnectTimeout(15000);
+                c.setReadTimeout(60000);
+                c.setRequestProperty("User-Agent", "ChatT2020");
+
+                ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                java.io.InputStream in = c.getInputStream();
+                byte[] buf = new byte[8192];
+                int r;
+                long total = 0;
+                while ((r = in.read(buf)) != -1) {
+                    bos.write(buf, 0, r);
+                    total += r;
+                    if (total > 40L * 1024 * 1024) throw new Exception("файл слишком большой");
+                }
+                in.close();
+                byte[] data = bos.toByteArray();
+
+                String saved;
+                if (Build.VERSION.SDK_INT >= 29) {
+                    android.content.ContentValues v = new android.content.ContentValues();
+                    v.put(MediaStore.Images.Media.DISPLAY_NAME, name);
+                    v.put(MediaStore.Images.Media.MIME_TYPE, mime);
+                    v.put(MediaStore.Images.Media.RELATIVE_PATH,
+                            android.os.Environment.DIRECTORY_PICTURES + "/Chat T2020");
+                    v.put(MediaStore.Images.Media.IS_PENDING, 1);
+                    Uri item = app.getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, v);
+                    if (item == null) throw new Exception("галерея отклонила запись");
+                    java.io.OutputStream os = app.getContentResolver().openOutputStream(item);
+                    os.write(data);
+                    os.flush();
+                    os.close();
+                    v.clear();
+                    v.put(MediaStore.Images.Media.IS_PENDING, 0);
+                    app.getContentResolver().update(item, v, null, null);
+                    saved = "Pictures/Chat T2020/" + name;
+                } else {
+                    File dir = new File(android.os.Environment.getExternalStoragePublicDirectory(
+                            android.os.Environment.DIRECTORY_PICTURES), "Chat T2020");
+                    if (!dir.exists()) dir.mkdirs();
+                    File f = new File(dir, name);
+                    java.io.FileOutputStream fos = new java.io.FileOutputStream(f);
+                    fos.write(data);
+                    fos.flush();
+                    fos.close();
+                    android.media.MediaScannerConnection.scanFile(app,
+                            new String[]{f.getAbsolutePath()}, new String[]{mime}, null);
+                    saved = f.getAbsolutePath();
+                }
+
+                JSObject ret = new JSObject();
+                ret.put("saved", true);
+                ret.put("path", saved);
+                ret.put("bytes", data.length);
+                call.resolve(ret);
+            } catch (Exception e) {
+                call.reject("Не удалось сохранить: " + e.getMessage());
+            } finally {
+                if (c != null) c.disconnect();
+            }
+        });
     }
 }

@@ -9,7 +9,6 @@ const MAX = 20 * 1024 * 1024;
 
 function sniff(buf) {
   if (buf.length > 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return { ext: '.jpg', mime: 'image/jpeg' };
-  if (buf.length > 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return { ext: '.jpeg', mime: 'image/jpeg' };
   if (buf.length > 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return { ext: '.png', mime: 'image/png' };
   if (buf.length > 12 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') return { ext: '.webp', mime: 'image/webp' };
   return null;
@@ -47,7 +46,7 @@ export default async function handler(req, res) {
   if (!verifyToken(h.substring(7))) return res.status(401).json({ error: 'Невалидный токен' });
 
   const declared = Number(req.headers['content-length'] || 0);
-  if (declared > MAX) return res.status(413).json({ error: 'Файл больше 8 МБ' });
+  if (declared > MAX) return res.status(413).json({ error: 'Файл больше 20 МБ' });
 
   try {
     const buf = await readBody(req);
@@ -65,7 +64,7 @@ export default async function handler(req, res) {
 
     res.status(200).json({ url: `/uploads/${ym}/${name}`, bytes: buf.length, mime: kind.mime });
   } catch (e) {
-    if (e && e.code === 'TOO_LARGE') return res.status(413).json({ error: 'Файл больше 8 МБ' });
+    if (e && e.code === 'TOO_LARGE') return res.status(413).json({ error: 'Файл больше 20 МБ' });
     console.error('upload error:', e);
     res.status(500).json({ error: 'Не удалось сохранить файл на сервере' });
   }
