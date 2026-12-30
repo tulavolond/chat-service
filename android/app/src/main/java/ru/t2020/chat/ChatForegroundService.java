@@ -5,11 +5,9 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
-import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
-import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.IBinder;
 import android.util.Log;
@@ -40,7 +38,6 @@ public class ChatForegroundService extends Service {
     private long myUserId = -1;
     private int notifId = 2000;
     private static long lastAuthNotify = 0;
-    private WifiManager.WifiLock wifiLock;
 
     @Override
     public void onCreate() {
@@ -51,14 +48,6 @@ public class ChatForegroundService extends Service {
             fg.setShowBadge(false);
             nm.createNotificationChannel(fg);
             nm.createNotificationChannel(new NotificationChannel(MSG_CHANNEL, "Сообщения", NotificationManager.IMPORTANCE_HIGH));
-        }
-        try {
-            WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
-            wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "ChatT2020:socket");
-            wifiLock.setReferenceCounted(false);
-            wifiLock.acquire();
-        } catch (Exception e) {
-            Log.w(TAG, "wifilock", e);
         }
     }
 
@@ -106,8 +95,8 @@ public class ChatForegroundService extends Service {
             opts.transports = new String[]{"websocket"};
             opts.forceNew = true;
             opts.reconnection = true;
-            opts.reconnectionDelay = 2000;
-            opts.reconnectionDelayMax = 30000;
+            opts.reconnectionDelay = 3000;
+            opts.reconnectionDelayMax = 60000;
             opts.timeout = 20000;
 
             socket = IO.socket(URI.create(SERVER_URL), opts);
@@ -172,9 +161,6 @@ public class ChatForegroundService extends Service {
             socket.disconnect();
             socket.close();
             socket = null;
-        }
-        if (wifiLock != null && wifiLock.isHeld()) {
-            try { wifiLock.release(); } catch (Exception ignored) {}
         }
         super.onDestroy();
     }
