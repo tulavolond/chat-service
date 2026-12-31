@@ -35,7 +35,7 @@ function blip(kind, volume) {
     g.gain.exponentialRampToValueAtTime(0.0001, t + 0.22);
     o.connect(g).connect(audioCtx.destination);
     o.start(t); o.stop(t + 0.24);
-  } catch (e) {}
+  } catch (e) { }
 }
 
 const hue = (s) => {
@@ -114,7 +114,7 @@ function uploadBlob(blob, onProgress) {
     xhr.upload.onprogress = (e) => { if (e.lengthComputable) onProgress(Math.round((e.loaded / e.total) * 100)); };
     xhr.onload = () => {
       let d = {};
-      try { d = JSON.parse(xhr.responseText || '{}'); } catch (e) {}
+      try { d = JSON.parse(xhr.responseText || '{}'); } catch (e) { }
       if (xhr.status >= 200 && xhr.status < 300 && d.url) return resolve(d);
       if (xhr.status === 413) return reject(new Error('Сервер отклонил фото как слишком большое. Попробуйте другое или уменьшите его.'));
       if (xhr.status === 401) return reject(new Error('Сессия истекла — войдите заново и повторите отправку'));
@@ -171,7 +171,7 @@ function LinkCard({ url }) {
   }, [url]);
   if (!data) return null;
   let host = url;
-  try { host = new URL(url).hostname.replace(/^www\./, ''); } catch (e) {}
+  try { host = new URL(url).hostname.replace(/^www\./, ''); } catch (e) { }
   if (!data.ok || !data.title) {
     return (
       <a className="t2-link" href={url} target="_blank" rel="noreferrer noopener">
@@ -319,7 +319,7 @@ export default function Home({ theme, setTheme }) {
       const d = await authGet('/api/rooms');
       setRooms(d.rooms || []);
       setOnline((d.online || []).map(Number));
-    } catch (e) {}
+    } catch (e) { }
   }, [user]);
 
   const markRead = useCallback(async (roomId, lastId) => {
@@ -331,7 +331,7 @@ export default function Home({ theme, setTheme }) {
         body: JSON.stringify({ roomId, lastMessageId: lastId }),
       });
       setRooms((prev) => prev.map((r) => (r.roomId === roomId ? { ...r, unreadCount: 0 } : r)));
-    } catch (e) {}
+    } catch (e) { }
   }, [user]);
 
   const loadMessages = useCallback(async (roomId) => {
@@ -450,10 +450,20 @@ export default function Home({ theme, setTheme }) {
   const peerOnline = active && active.type === 'dm' ? online.includes(Number(active.peer?.id)) : false;
   const media = useMemo(() => messages.filter((m) => m.imageUrl && !m.deleted), [messages]);
   const totalUnread = rooms.reduce((s, r) => s + (r.unreadCount || 0), 0);
-    useEffect(() => {
+
+  useEffect(() => {
     if (!Capacitor.isNativePlatform()) return;
-    ChatService.setBadge({ count: totalUnread }).catch(() => {});
+    ChatService.setBadge({ count: totalUnread }).catch(() => { });
   }, [totalUnread]);
+
+  // Страховка: как только пользователь вошёл — передаём токен сервису и запускаем его
+  useEffect(() => {
+    if (!user || !Capacitor.isNativePlatform()) return;
+    const t = token();
+    if (!t) return;
+    ChatService.start({ token: t }).catch(() => { });
+  }, [user]);
+
   const subtitle = typing.length
     ? `${typing.join(', ')} печатает…`
     : active?.type === 'dm' ? (peerOnline ? 'в сети' : 'не в сети') : 'Общая комната';
@@ -549,7 +559,7 @@ export default function Home({ theme, setTheme }) {
     }
   };
 
-    const send = async () => {
+  const send = async () => {
     const body = text.trim();
     if ((!body && !pending) || !socketRef.current || !connected) return;
     const clientId = `c${Date.now()}${Math.random().toString(16).slice(2, 8)}`;

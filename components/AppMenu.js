@@ -162,9 +162,17 @@ export default function AppMenu({
               try { await ChatService.startServiceNow(); notify('Сервис запущен'); }
               catch (e) { notify(String((e && e.message) || e), 'err'); }
             }}>▶ Запустить сервис</button>
-            <button className="t2-menu-btn" onClick={() => ChatService.openAutoStart().catch(() => {})}>⚙ Автозапуск (Huawei/Xiaomi)</button>
-            <button className="t2-menu-btn" onClick={() => ChatService.openNotificationSettings().catch(() => {})}>⚙ Настройки уведомлений</button>
-            {diag ? <pre className="t2-note" style={{whiteSpace:'pre-wrap',fontFamily:'inherit'}}>{diag}</pre> : null}
+            <button className="t2-menu-btn" onClick={async () => {
+              const t = localStorage.getItem('token');
+              if (!t) { notify('Нет токена — выйдите и войдите в аккаунт заново', 'err'); return; }
+              try {
+                await ChatService.start({ token: t });
+                notify('Токен сохранён, сервис запущен');
+              } catch (e) { notify(String((e && e.message) || e), 'err'); }
+            }}>🔧 Починить уведомления</button>
+            <button className="t2-menu-btn" onClick={() => ChatService.openAutoStart().catch(() => { })}>⚙ Автозапуск (Huawei/Xiaomi)</button>
+            <button className="t2-menu-btn" onClick={() => ChatService.openNotificationSettings().catch(() => { })}>⚙ Настройки уведомлений</button>
+            {diag ? <pre className="t2-note" style={{ whiteSpace: 'pre-wrap', fontFamily: 'inherit' }}>{diag}</pre> : null}
           </section>
 
         </div>
