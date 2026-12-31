@@ -1,8 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Capacitor, registerPlugin } from '@capacitor/core';
-
-const ChatService = registerPlugin('ChatService');
 
 const hue = (s) => {
   let h = 0;
@@ -51,9 +48,7 @@ export default function AppMenu({
   onRefresh, onExport, onClearCache, onTestSound, onReset, onOpenInfo, notify,
 }) {
   const [open, setOpen] = useState(false);
-  const [upd, setUpd] = useState({ state: 'idle' });
   const panelRef = useRef(null);
-  const native = Capacitor.isNativePlatform();
 
   useEffect(() => {
     if (!open) return;
@@ -63,29 +58,9 @@ export default function AppMenu({
     return () => window.removeEventListener('keydown', onKey);
   }, [open]);
 
-  const checkUpdate = async () => {
-    if (!native) { setUpd({ state: 'web' }); return; }
-    setUpd({ state: 'busy' });
-    try {
-      const r = await ChatService.checkUpdateNow();
-      setUpd({ state: 'done', r });
-    } catch (e) {
-      setUpd({ state: 'err', msg: (e && e.message) || String(e) });
-    }
-  };
-
-  const download = async (apkUrl) => {
-    try {
-      const d = await ChatService.downloadUpdate({ apkUrl });
-      if (d && d.started === false) {
-        notify('Разрешите установку из этого источника и повторите', 'err');
-      } else {
-        notify('Скачивание началось — нажмите на уведомление для установки');
-        setOpen(false);
-      }
-    } catch (e) {
-      notify((e && e.message) || 'Не удалось скачать обновление', 'err');
-    }
+  const askUpdate = () => {
+    setOpen(false);
+    window.dispatchEvent(new CustomEvent('chat:check-update'));
   };
 
   const overlay = open && typeof document !== 'undefined' ? createPortal(
@@ -139,21 +114,8 @@ export default function AppMenu({
 
           <section className="t2-group">
             <div className="t2-group-title">Приложение</div>
-            <button className="t2-menu-btn primary" onClick={checkUpdate} disabled={upd.state === 'busy'}>
-              {upd.state === 'busy' ? 'Проверяем…' : '⟳ Проверить обновление'}
-            </button>
-            {upd.state === 'web' ? <p className="t2-note">Открыта веб-версия — она обновляется сама при перезагрузке страницы.</p> : null}
-            {upd.state === 'err' ? <p className="t2-note err">{upd.msg}</p> : null}
-            {upd.state === 'done' ? (
-              upd.r && upd.r.updateAvailable ? (
-                <div className="t2-upd">
-                  <p className="t2-note">Доступна версия <b>{upd.r.versionName}</b>{upd.r.notes ? ` — ${upd.r.notes}` : ''}</p>
-                  <button className="t2-menu-btn primary" onClick={() => download(upd.r.apkUrl)}>Скачать и установить</button>
-                </div>
-              ) : (
-                <p className="t2-note ok">Установлена последняя версия (сборка {upd.r ? upd.r.localCode : '—'}).</p>
-              )
-            ) : null}
+            <button className="t2-menu-btn primary" onClick={askUpdate}>⟳ Проверить обновление</button>
+            <p className="t2-note">Обновление скачивается прямо здесь: виден прогресс, после загрузки появится кнопка «Установить». Уведомления не нужны.</p>
             <p className="t2-note">Пуши работают, пока в шторке висит «На связи». Если пропадают — отключите оптимизацию батареи для Chat T2020 и разрешите автозапуск.</p>
             <button className="t2-menu-btn" onClick={() => { onClearCache(); notify('Кэш превью очищен'); }}>✦ Очистить кэш превью</button>
             <button className="t2-menu-btn" onClick={() => { onReset(); notify('Настройки сброшены'); }}>Сбросить настройки</button>

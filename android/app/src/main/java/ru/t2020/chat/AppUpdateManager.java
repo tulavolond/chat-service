@@ -1,9 +1,5 @@
 package ru.t2020.chat;
 
-import android.app.Notification;
-import android.app.NotificationChannel;
-import android.app.NotificationManager;
-import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
@@ -12,9 +8,7 @@ import android.os.Build;
 import android.os.Environment;
 import android.provider.Settings;
 import android.util.Log;
-import android.widget.Toast;
 
-import androidx.core.app.NotificationCompat;
 import androidx.core.content.FileProvider;
 import androidx.core.content.pm.PackageInfoCompat;
 
@@ -24,39 +18,27 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.io.RandomAccessFile;
 import java.net.HttpURLConnection;
 import java.net.URL;
-import java.util.concurrent.Executors;
 
 public class AppUpdateManager {
 
     private static final String TAG = "AppUpdate";
     private static final String VERSION_URL = "https://chat.t2020.ru/app/version.json";
-    private static final String CHANNEL = "chat_updates_v2";
-    private static final int NOTIF_AVAILABLE = 3001;
-    private static final int NOTIF_PROGRESS = 3002;
-    public static final String ACTION_INSTALL = "ru.t2020.chat.INSTALL_UPDATE";
 
-    private static volatile boolean downloading = false;
-
-    public static void checkAsync(Context context) {
-        Context app = context.getApplicationContext();
-        Executors.newSingleThreadExecutor().execute(() -> {
-            try {
-                JSONObject r = checkSync(app);
-                if (r.getBoolean("updateAvailable")) {
-                    notifyAvailable(app, r.getString("versionName"), r.getString("apkUrl"), r.getString("notes"));
-                }
-            } catch (Exception e) {
-                Log.w(TAG, "check failed", e);
-            }
-        });
+    public interface Progress {
+        void onProgress(int percent, long loaded, long total);
     }
+
+    public static volatile boolean cancelRequested = false;
+    private static File lastApk = null;
 
     public static JSONObject checkSync(Context context) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(VERSION_URL).openConnection();
         c.setConnectTimeout(10000);
         c.setReadTimeout(10000);
+        c.setRequestProperty("Cache-Control", "no-cache");
         JSONObject o;
         try {
             o = new JSONObject(readAll(c.getInputStream()));
@@ -77,116 +59,99 @@ public class AppUpdateManager {
         return res;
     }
 
-    private static void notifyAvailable(Context context, String name, String apkUrl, String notes) {
-        createChannel(context);
-        Intent tap = new Intent(context, UpdateActionReceiver.class);
-        tap.setAction(ACTION_INSTALL);
-        tap.putExtra("apkUrl", apkUrl);
-        PendingIntent pending = PendingIntent.getBroadcast(context, 100, tap,
-                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-        Notification n = new NotificationCompat.Builder(context, CHANNEL)
-                .setSmallIcon(R.drawable.ic_stat_chat)
-                .setContentTitle("Доступно обновление " + name)
-                .setContentText(notes.isEmpty() ? "Нажмите, чтобы установить" : notes)
-                .setAutoCancel(true)
-                .setContentIntent(pending)
-                .build();
-        nm(context).notify(NOTIF_AVAILABLE, n);
+    public static File apkFile(Context ctx) {
+        return new File(ctx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "chat-update.apk");
     }
 
-    public static boolean downloadAndInstall(Context context, String apkUrl) {
-        if (downloading) return false;
-        Context app = context.getApplicationContext();
+    public static File getLastApk(Context ctx) {
+        if (lastApk != null && lastApk.exists() && lastApk.length() > 0) return lastApk;
+        File f = apkFile(ctx);
+        if (f.exists() && f.length() > 0) { lastApk = f; return f; }
+        return null;
+    }
 
-        if (Build.VERSION.SDK_INT >= 26 && !app.getPackageManager().canRequestPackageInstalls()) {
-            Toast.makeText(app, "Разрешите установку из этого источника и нажмите ещё раз", Toast.LENGTH_LONG).show();
-            Intent i = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + app.getPackageName()));
-            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            app.startActivity(i);
-            return false;
-        }
+    public static File download(Context ctx, String url, Progress p) throws Exception {
+        cancelRequested = false;
+        File out = apkFile(ctx);
+        File dir = out.getParentFile();
+        if (dir != null && !dir.exists()) dir.mkdirs();
+        File tmp = new File(out.getAbsolutePath() + ".part");
+        if (tmp.exists()) tmp.delete();
 
-        downloading = true;
-        Executors.newSingleThreadExecutor().execute(() -> {
-            File apk = new File(app.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "chat-update.apk");
-            createChannel(app);
-            NotificationCompat.Builder b = new NotificationCompat.Builder(app, CHANNEL)
-                    .setSmallIcon(R.drawable.ic_stat_chat)
-                    .setContentTitle("Скачивание обновления…")
-                    .setProgress(100, 0, false)
-                    .setOngoing(true);
-            nm(app).notify(NOTIF_PROGRESS, b.build());
+        HttpURLConnection c = null;
+        InputStream in = null;
+        FileOutputStream fos = null;
+        try {
+            c = (HttpURLConnection) new URL(url).openConnection();
+            c.setConnectTimeout(15000);
+            c.setReadTimeout(30000);
+            c.setInstanceFollowRedirects(true);
+            c.setRequestProperty("User-Agent", "ChatT2020");
+            int code = c.getResponseCode();
+            if (code != 200) throw new Exception("Сервер ответил " + code + " на запрос APK");
 
-            HttpURLConnection c = null;
-            try {
-                c = (HttpURLConnection) new URL(apkUrl).openConnection();
-                c.setConnectTimeout(15000);
-                c.setReadTimeout(30000);
-                int total = c.getContentLength();
-                InputStream in = c.getInputStream();
-                FileOutputStream out = new FileOutputStream(apk);
-                byte[] buf = new byte[8192];
-                int read, done = 0, lastPct = -1;
-                while ((read = in.read(buf)) != -1) {
-                    out.write(buf, 0, read);
-                    done += read;
-                    if (total > 0) {
-                        int pct = done * 100 / total;
-                        if (pct != lastPct) {
-                            lastPct = pct;
-                            b.setProgress(100, pct, false);
-                            nm(app).notify(NOTIF_PROGRESS, b.build());
-                        }
-                    }
+            long total = c.getContentLengthLong();
+            in = c.getInputStream();
+            fos = new FileOutputStream(tmp);
+            byte[] buf = new byte[16384];
+            long done = 0;
+            int r, lastPct = -1;
+            long lastTs = 0;
+            while ((r = in.read(buf)) != -1) {
+                if (cancelRequested) throw new Exception("cancelled");
+                fos.write(buf, 0, r);
+                done += r;
+                int pct = total > 0 ? (int) (done * 100 / total) : 0;
+                long now = System.currentTimeMillis();
+                if (p != null && (pct != lastPct || now - lastTs > 250)) {
+                    lastPct = pct;
+                    lastTs = now;
+                    p.onProgress(Math.min(99, pct), done, total);
                 }
-                out.flush();
-                out.close();
-                in.close();
-                nm(app).cancel(NOTIF_PROGRESS);
-                showInstallReady(app, apk);
-            } catch (Exception e) {
-                Log.e(TAG, "download failed", e);
-                nm(app).cancel(NOTIF_PROGRESS);
-                Notification n = new NotificationCompat.Builder(app, CHANNEL)
-                        .setSmallIcon(R.drawable.ic_stat_chat)
-                        .setContentTitle("Не удалось скачать обновление")
-                        .setContentText("Попробуйте позже")
-                        .setAutoCancel(true)
-                        .build();
-                nm(app).notify(NOTIF_PROGRESS, n);
-            } finally {
-                if (c != null) c.disconnect();
-                downloading = false;
             }
-        });
-        return true;
-    }
+            fos.flush();
+            fos.close(); fos = null;
+            in.close(); in = null;
 
-    private static void showInstallReady(Context context, File apk) {
-        Uri uri = FileProvider.getUriForFile(context, context.getPackageName() + ".fileprovider", apk);
-        Intent i = new Intent(Intent.ACTION_VIEW);
-        i.setDataAndType(uri, "application/vnd.android.package-archive");
-        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-        PendingIntent pending = PendingIntent.getActivity(context, 101, i,
-                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-        Notification n = new NotificationCompat.Builder(context, CHANNEL)
-                .setSmallIcon(R.drawable.ic_stat_chat)
-                .setContentTitle("Обновление скачано")
-                .setContentText("Нажмите, чтобы установить")
-                .setAutoCancel(true)
-                .setContentIntent(pending)
-                .build();
-        nm(context).notify(NOTIF_PROGRESS, n);
-    }
+            if (total > 0 && done < total) throw new Exception("Загрузка оборвалась, попробуйте ещё раз");
+            if (done < 1024) throw new Exception("Файл слишком маленький — проверьте ссылку на APK");
 
-    private static NotificationManager nm(Context c) {
-        return (NotificationManager) c.getSystemService(Context.NOTIFICATION_SERVICE);
-    }
+            RandomAccessFile raf = new RandomAccessFile(tmp, "r");
+            int b0 = raf.read(), b1 = raf.read();
+            raf.close();
+            if (b0 != 'P' || b1 != 'K') {
+                tmp.delete();
+                throw new Exception("По ссылке не APK-файл. Проверьте public/app/chat-t2020.apk и apkUrl в version.json");
+            }
 
-    private static void createChannel(Context c) {
-        if (Build.VERSION.SDK_INT >= 26) {
-            nm(c).createNotificationChannel(new NotificationChannel(CHANNEL, "Обновления", NotificationManager.IMPORTANCE_DEFAULT));
+            if (out.exists()) out.delete();
+            if (!tmp.renameTo(out)) throw new Exception("Не удалось сохранить файл обновления");
+
+            lastApk = out;
+            if (p != null) p.onProgress(100, done, total > 0 ? total : done);
+            Log.i(TAG, "downloaded " + done + " bytes");
+            return out;
+        } finally {
+            try { if (fos != null) fos.close(); } catch (Exception ignored) {}
+            try { if (in != null) in.close(); } catch (Exception ignored) {}
+            if (c != null) c.disconnect();
+            if (tmp.exists()) tmp.delete();
         }
+    }
+
+    public static boolean canInstall(Context ctx) {
+        return Build.VERSION.SDK_INT < 26 || ctx.getPackageManager().canRequestPackageInstalls();
+    }
+
+    public static void openInstallSettings(Context ctx) {
+        Intent i = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:" + ctx.getPackageName()));
+        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        ctx.startActivity(i);
+    }
+
+    public static Uri uriFor(Context ctx, File f) {
+        return FileProvider.getUriForFile(ctx, ctx.getPackageName() + ".fileprovider", f);
     }
 
     private static String readAll(InputStream in) throws Exception {

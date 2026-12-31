@@ -45,14 +45,12 @@ public class ChatServicePlugin extends Plugin {
 
     private static PluginCall pendingPhotoCall = null;
     private static File pendingPhotoFile = null;
+    private static volatile boolean downloading = false;
 
     @PluginMethod
     public void start(PluginCall call) {
         String token = call.getString("token");
-        if (token == null || token.isEmpty()) {
-            call.reject("token is required");
-            return;
-        }
+        if (token == null || token.isEmpty()) { call.reject("token is required"); return; }
         long userId = -1;
         try {
             String[] parts = token.split("\\.");
@@ -82,12 +80,6 @@ public class ChatServicePlugin extends Plugin {
     }
 
     @PluginMethod
-    public void checkUpdate(PluginCall call) {
-        AppUpdateManager.checkAsync(getContext());
-        call.resolve();
-    }
-
-    @PluginMethod
     public void checkUpdateNow(PluginCall call) {
         Context app = getContext().getApplicationContext();
         Executors.newSingleThreadExecutor().execute(() -> {
@@ -108,31 +100,101 @@ public class ChatServicePlugin extends Plugin {
     }
 
     @PluginMethod
-    public void downloadUpdate(PluginCall call) {
+    public void checkUpdate(PluginCall call) {
+        checkUpdateNow(call);
+    }
+
+    @PluginMethod
+    public void downloadUpdateNow(PluginCall call) {
         String url = call.getString("apkUrl");
-        if (url == null || url.isEmpty()) {
-            call.reject("apkUrl is required");
+        if (url == null || url.isEmpty()) { call.reject("apkUrl is required"); return; }
+        if (downloading) { call.reject("Загрузка уже идёт"); return; }
+        downloading = true;
+        Context app = getContext().getApplicationContext();
+        Executors.newSingleThreadExecutor().execute(() -> {
+            try {
+                File f = AppUpdateManager.download(app, url, (percent, loaded, total) -> {
+                    JSObject e = new JSObject();
+                    e.put("percent", percent);
+                    e.put("loaded", loaded);
+                    e.put("total", total);
+                    Activity a = getActivity();
+                    if (a != null) a.runOnUiThread(() -> notifyListeners("updateProgress", e));
+                    else notifyListeners("updateProgress", e);
+                });
+                JSObject ret = new JSObject();
+                ret.put("ok", true);
+                ret.put("bytes", f.length());
+                ret.put("path", f.getAbsolutePath());
+                call.resolve(ret);
+            } catch (Exception e) {
+                String m = e.getMessage();
+                call.reject(m == null ? "Ошибка загрузки" : m);
+            } finally {
+                downloading = false;
+            }
+        });
+    }
+
+    @PluginMethod
+    public void downloadUpdate(PluginCall call) {
+        downloadUpdateNow(call);
+    }
+
+    @PluginMethod
+    public void cancelUpdateDownload(PluginCall call) {
+        AppUpdateManager.cancelRequested = true;
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void canInstallNow(PluginCall call) {
+        JSObject ret = new JSObject();
+        ret.put("allowed", AppUpdateManager.canInstall(getContext()));
+        ret.put("hasFile", AppUpdateManager.getLastApk(getContext()) != null);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void openInstallSettings(PluginCall call) {
+        try {
+            AppUpdateManager.openInstallSettings(getContext());
+            call.resolve();
+        } catch (Exception e) {
+            call.reject("Не удалось открыть настройки: " + e.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void installUpdate(PluginCall call) {
+        Context ctx = getContext();
+        File f = AppUpdateManager.getLastApk(ctx);
+        if (f == null) { call.reject("Файл обновления не найден — скачайте заново"); return; }
+        if (!AppUpdateManager.canInstall(ctx)) {
+            try { AppUpdateManager.openInstallSettings(ctx); } catch (Exception ignored) {}
+            call.reject("need_permission");
             return;
         }
-        boolean started = AppUpdateManager.downloadAndInstall(getContext(), url);
-        JSObject ret = new JSObject();
-        ret.put("started", started);
-        call.resolve(ret);
+        try {
+            Uri uri = AppUpdateManager.uriFor(ctx, f);
+            Intent i = new Intent(Intent.ACTION_VIEW);
+            i.setDataAndType(uri, "application/vnd.android.package-archive");
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            Activity a = getActivity();
+            if (a != null) a.startActivity(i); else ctx.startActivity(i);
+            call.resolve();
+        } catch (Exception e) {
+            call.reject("Не удалось запустить установку: " + e.getMessage());
+        }
     }
 
     @PluginMethod
     public void takePhoto(PluginCall call) {
         Activity act = getActivity();
-        if (act == null) {
-            call.reject("Приложение не активно — откройте его и повторите");
-            return;
-        }
+        if (act == null) { call.reject("Приложение не активно — откройте его и повторите"); return; }
         try {
             File dir = new File(getContext().getCacheDir(), "camera");
-            if (!dir.exists() && !dir.mkdirs()) {
-                call.reject("Не удалось создать временную папку для снимка");
-                return;
-            }
+            if (!dir.exists() && !dir.mkdirs()) { call.reject("Не удалось создать временную папку для снимка"); return; }
             File photo = new File(dir, "shot.jpg");
             if (photo.exists()) photo.delete();
 
@@ -174,10 +236,7 @@ public class ChatServicePlugin extends Plugin {
         pendingPhotoFile = null;
         if (call == null) return;
 
-        if (!ok || file == null || !file.exists() || file.length() == 0) {
-            call.reject("cancelled");
-            return;
-        }
+        if (!ok || file == null || !file.exists() || file.length() == 0) { call.reject("cancelled"); return; }
 
         try {
             BitmapFactory.Options bounds = new BitmapFactory.Options();
@@ -191,10 +250,7 @@ public class ChatServicePlugin extends Plugin {
             BitmapFactory.Options opts = new BitmapFactory.Options();
             opts.inSampleSize = sample;
             Bitmap bmp = BitmapFactory.decodeFile(file.getAbsolutePath(), opts);
-            if (bmp == null) {
-                call.reject("Не удалось прочитать снимок");
-                return;
-            }
+            if (bmp == null) { call.reject("Не удалось прочитать снимок"); return; }
 
             int rotation = 0;
             try {
@@ -239,29 +295,6 @@ public class ChatServicePlugin extends Plugin {
             call.reject("Не удалось обработать снимок: " + e.getMessage());
         } finally {
             try { if (file.exists()) file.delete(); } catch (Exception ignored) {}
-        }
-    }
-
-    private SharedPreferences prefs() {
-        return getContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-    }
-
-    private void requestBatteryExemptionOnce() {
-        try {
-            PowerManager pm = (PowerManager) getContext().getSystemService(Context.POWER_SERVICE);
-            if (pm.isIgnoringBatteryOptimizations(getContext().getPackageName())) return;
-            if (prefs().getBoolean("batteryAsked", false)) return;
-            prefs().edit().putBoolean("batteryAsked", true).apply();
-            Intent i = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                    Uri.parse("package:" + getContext().getPackageName()));
-            if (getActivity() != null) {
-                getActivity().startActivity(i);
-            } else {
-                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                getContext().startActivity(i);
-            }
-        } catch (Exception e) {
-            Log.w("ChatServicePlugin", "battery settings unavailable", e);
         }
     }
 
@@ -351,5 +384,24 @@ public class ChatServicePlugin extends Plugin {
                 if (c != null) c.disconnect();
             }
         });
+    }
+
+    private SharedPreferences prefs() {
+        return getContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+    }
+
+    private void requestBatteryExemptionOnce() {
+        try {
+            PowerManager pm = (PowerManager) getContext().getSystemService(Context.POWER_SERVICE);
+            if (pm.isIgnoringBatteryOptimizations(getContext().getPackageName())) return;
+            if (prefs().getBoolean("batteryAsked", false)) return;
+            prefs().edit().putBoolean("batteryAsked", true).apply();
+            Intent i = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    Uri.parse("package:" + getContext().getPackageName()));
+            if (getActivity() != null) getActivity().startActivity(i);
+            else { i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK); getContext().startActivity(i); }
+        } catch (Exception e) {
+            Log.w("ChatServicePlugin", "battery settings unavailable", e);
+        }
     }
 }
