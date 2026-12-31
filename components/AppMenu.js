@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { Capacitor, registerPlugin } from '@capacitor/core';
+const ChatService = registerPlugin('ChatService');
 
 const hue = (s) => {
   let h = 0;
@@ -48,6 +50,7 @@ export default function AppMenu({
   onRefresh, onExport, onClearCache, onTestSound, onReset, onOpenInfo, notify,
 }) {
   const [open, setOpen] = useState(false);
+  const [diag, setDiag] = useState('');
   const panelRef = useRef(null);
 
   useEffect(() => {
@@ -128,6 +131,42 @@ export default function AppMenu({
             </button>
             <p className="t2-note">После выхода пуши этого аккаунта останавливаются и включаются снова при входе.</p>
           </section>
+
+          <section className="t2-group">
+            <div className="t2-group-title">Диагностика</div>
+            <button className="t2-menu-btn primary" onClick={async () => {
+              try {
+                const d = await ChatService.getDiagnostics();
+                setDiag(
+                  `Версия: ${d.versionName} (сборка ${d.versionCode})\n` +
+                  `Устройство: ${d.device}\n` +
+                  `Сервис запущен: ${d.serviceRunning ? 'ДА' : 'НЕТ'}\n` +
+                  `Сокет подключён: ${d.socketConnected ? 'ДА' : 'НЕТ'}\n` +
+                  `Токен сохранён: ${d.hasToken ? 'ДА' : 'НЕТ'}\n` +
+                  `Уведомления разрешены: ${d.notificationsEnabled ? 'ДА' : 'НЕТ'}\n` +
+                  `Канал сообщений: ${d.msgChannel}\n` +
+                  `Канал соединения: ${d.fgChannel}\n` +
+                  `Батарея без ограничений: ${d.batteryUnrestricted ? 'ДА' : 'НЕТ'}`
+                );
+              } catch (e) { setDiag('Ошибка: ' + String((e && e.message) || e)); }
+            }}>🔍 Показать состояние</button>
+            <button className="t2-menu-btn" onClick={async () => {
+              try { await ChatService.testNotification(); notify('Тестовое уведомление отправлено'); }
+              catch (e) { notify(String((e && e.message) || e), 'err'); }
+            }}>🔔 Тест уведомления</button>
+            <button className="t2-menu-btn" onClick={async () => {
+              try { await ChatService.testBadge({ count: 5 }); notify('Значок должен показать 5'); }
+              catch (e) { notify(String((e && e.message) || e), 'err'); }
+            }}>🔢 Тест значка (5)</button>
+            <button className="t2-menu-btn" onClick={async () => {
+              try { await ChatService.startServiceNow(); notify('Сервис запущен'); }
+              catch (e) { notify(String((e && e.message) || e), 'err'); }
+            }}>▶ Запустить сервис</button>
+            <button className="t2-menu-btn" onClick={() => ChatService.openAutoStart().catch(() => {})}>⚙ Автозапуск (Huawei/Xiaomi)</button>
+            <button className="t2-menu-btn" onClick={() => ChatService.openNotificationSettings().catch(() => {})}>⚙ Настройки уведомлений</button>
+            {diag ? <pre className="t2-note" style={{whiteSpace:'pre-wrap',fontFamily:'inherit'}}>{diag}</pre> : null}
+          </section>
+
         </div>
       </div>
     </>,

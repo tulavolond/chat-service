@@ -399,6 +399,118 @@ public class ChatServicePlugin extends Plugin {
         call.resolve();
     }
 
+    @PluginMethod
+    public void getDiagnostics(PluginCall call) {
+        android.content.Context ctx = getContext();
+        JSObject r = new JSObject();
+        try {
+            android.content.pm.PackageInfo pi = ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0);
+            r.put("versionCode", androidx.core.content.pm.PackageInfoCompat.getLongVersionCode(pi));
+            r.put("versionName", pi.versionName);
+        } catch (Exception e) {
+            r.put("versionCode", -1);
+            r.put("versionName", "?");
+        }
+        r.put("device", Build.MANUFACTURER + " " + Build.MODEL + " / Android " + Build.VERSION.RELEASE);
+        r.put("serviceRunning", ChatForegroundService.isRunning());
+        r.put("socketConnected", ChatForegroundService.isConnected());
+        r.put("appInForeground", ChatForegroundService.appInForeground);
+        String t = prefs().getString("token", "");
+        r.put("hasToken", t != null && !t.isEmpty());
+        r.put("notificationsEnabled", androidx.core.app.NotificationManagerCompat.from(ctx).areNotificationsEnabled());
+        if (Build.VERSION.SDK_INT >= 26) {
+            android.app.NotificationManager nm =
+                    (android.app.NotificationManager) ctx.getSystemService(android.content.Context.NOTIFICATION_SERVICE);
+            android.app.NotificationChannel msg = nm.getNotificationChannel(ChatForegroundService.MSG_CHANNEL);
+            android.app.NotificationChannel fg = nm.getNotificationChannel(ChatForegroundService.FG_CHANNEL);
+            r.put("msgChannel", msg == null ? "нет канала" : ("importance=" + msg.getImportance()));
+            r.put("fgChannel", fg == null ? "нет канала" : ("importance=" + fg.getImportance()));
+        }
+        try {
+            android.os.PowerManager pm = (android.os.PowerManager) ctx.getSystemService(android.content.Context.POWER_SERVICE);
+            r.put("batteryUnrestricted", pm.isIgnoringBatteryOptimizations(ctx.getPackageName()));
+        } catch (Exception e) { r.put("batteryUnrestricted", "unknown"); }
+        call.resolve(r);
+    }
+
+    @PluginMethod
+    public void testNotification(PluginCall call) {
+        try {
+            ChatForegroundService.testNotification(getContext());
+            call.resolve();
+        } catch (Exception e) {
+            call.reject("Ошибка теста: " + e.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void testBadge(PluginCall call) {
+        Integer c = call.getInt("count", 5);
+        ChatForegroundService.setBadge(getContext(), c == null ? 5 : c);
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void startServiceNow(PluginCall call) {
+        String token = prefs().getString("token", null);
+        if (token == null || token.isEmpty()) {
+            call.reject("Нет сохранённого токена — выйдите и войдите в аккаунт заново");
+            return;
+        }
+        try {
+            ContextCompat.startForegroundService(getContext(), new Intent(getContext(), ChatForegroundService.class));
+            call.resolve();
+        } catch (Exception e) {
+            call.reject("Не удалось запустить сервис: " + e.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void openNotificationSettings(PluginCall call) {
+        try {
+            Intent i = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS);
+            i.putExtra(Settings.EXTRA_APP_PACKAGE, getContext().getPackageName());
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            getContext().startActivity(i);
+            call.resolve();
+        } catch (Exception e) {
+            call.reject("Откройте настройки уведомлений вручную");
+        }
+    }
+
+    @PluginMethod
+    public void openAutoStart(PluginCall call) {
+        String[][] targets = {
+                {"com.huawei.systemmanager", "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity"},
+                {"com.huawei.systemmanager", "com.huawei.systemmanager.appcontrol.activity.StartupAppControlActivity"},
+                {"com.huawei.systemmanager", "com.huawei.systemmanager.optimize.process.ProtectActivity"},
+                {"com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity"},
+                {"com.coloros.safecenter", "com.coloros.safecenter.permission.startup.StartupAppListActivity"},
+                {"com.oppo.safe", "com.oppo.safe.permission.startup.StartupAppListActivity"},
+                {"com.vivo.permissionmanager", "com.vivo.permissionmanager.activity.BgStartUpManagerActivity"},
+                {"com.samsung.android.lool", "com.samsung.android.sm.ui.battery.BatteryActivity"}
+        };
+        for (String[] t : targets) {
+            try {
+                Intent i = new Intent();
+                i.setComponent(new android.content.ComponentName(t[0], t[1]));
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                getContext().startActivity(i);
+                call.resolve();
+                return;
+            } catch (Exception ignored) {}
+        }
+        try {
+            Intent i = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:" + getContext().getPackageName()));
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            getContext().startActivity(i);
+            call.resolve();
+        } catch (Exception e) {
+            call.reject("Откройте настройки приложения вручную");
+        }
+    }
+
     private SharedPreferences prefs() {
         return getContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
     }

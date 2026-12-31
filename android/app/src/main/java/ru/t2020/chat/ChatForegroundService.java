@@ -30,13 +30,15 @@ import io.socket.client.Socket;
 public class ChatForegroundService extends Service {
 
     public static volatile boolean appInForeground = false;
+    public static volatile boolean running = false;
+    public static volatile boolean connected = false;
 
     private static final String TAG = "ChatFgService";
     private static final String SERVER_URL = "https://chat.t2020.ru";
     private static final String PREFS = "chat_service";
     private static final int FG_ID = 1001;
-    private static final String FG_CHANNEL = "chat_service_v2";
-    private static final String MSG_CHANNEL = "chat_messages_v3";
+    public static final String FG_CHANNEL = "chat_service_v2";
+    public static final String MSG_CHANNEL = "chat_messages_v3";
 
     private static final AtomicInteger unread = new AtomicInteger(0);
     private static final List<Integer> shownIds = new ArrayList<>();
@@ -46,6 +48,45 @@ public class ChatForegroundService extends Service {
     private int notifId = 2000;
     private static long lastAuthNotify = 0;
 
+    public static boolean isRunning() { return running; }
+    public static boolean isConnected() { return connected; }
+
+    public static void ensureChannels(Context ctx) {
+        if (Build.VERSION.SDK_INT >= 26) {
+            NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+            NotificationChannel fg = new NotificationChannel(FG_CHANNEL, "Соединение", NotificationManager.IMPORTANCE_LOW);
+            fg.setShowBadge(false);
+            nm.createNotificationChannel(fg);
+
+            NotificationChannel msg = new NotificationChannel(MSG_CHANNEL, "Сообщения", NotificationManager.IMPORTANCE_HIGH);
+            msg.setShowBadge(true);
+            msg.enableLights(true);
+            msg.enableVibration(true);
+            nm.createNotificationChannel(msg);
+        }
+    }
+
+    public static void testNotification(Context ctx) {
+        ensureChannels(ctx);
+        BadgeHelper.set(ctx, 3);
+        Intent open = new Intent(ctx, MainActivity.class);
+        open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        PendingIntent pi = PendingIntent.getActivity(ctx, 0, open,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        Notification n = new NotificationCompat.Builder(ctx, MSG_CHANNEL)
+                .setSmallIcon(R.drawable.ic_stat_chat)
+                .setContentTitle("Тест Chat T2020")
+                .setContentText("Если вы видите это — уведомления работают")
+                .setStyle(new NotificationCompat.BigTextStyle().bigText("Если вы видите это — уведомления работают. Значок должен показать 3."))
+                .setNumber(3)
+                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                .setAutoCancel(true)
+                .setContentIntent(pi)
+                .build();
+        NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+        nm.notify(9999, n);
+    }
+
     public static void setBadge(Context ctx, int count) {
         int n = Math.max(0, count);
         unread.set(n);
@@ -53,9 +94,7 @@ public class ChatForegroundService extends Service {
         if (n == 0) clearShown(ctx);
     }
 
-    public static void clearBadge(Context ctx) {
-        setBadge(ctx, 0);
-    }
+    public static void clearBadge(Context ctx) { setBadge(ctx, 0); }
 
     private static void clearShown(Context ctx) {
         try {
@@ -72,18 +111,8 @@ public class ChatForegroundService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
-        if (Build.VERSION.SDK_INT >= 26) {
-            NotificationManager nm = getSystemService(NotificationManager.class);
-            NotificationChannel fg = new NotificationChannel(FG_CHANNEL, "Соединение", NotificationManager.IMPORTANCE_LOW);
-            fg.setShowBadge(false);
-            nm.createNotificationChannel(fg);
-
-            NotificationChannel msg = new NotificationChannel(MSG_CHANNEL, "Сообщения", NotificationManager.IMPORTANCE_HIGH);
-            msg.setShowBadge(true);
-            msg.enableLights(true);
-            msg.enableVibration(true);
-            nm.createNotificationChannel(msg);
-        }
+        running = true;
+        ensureChannels(this);
     }
 
     @Override
@@ -135,13 +164,13 @@ public class ChatForegroundService extends Service {
             opts.timeout = 20000;
 
             socket = IO.socket(URI.create(SERVER_URL), opts);
-            socket.on(Socket.EVENT_CONNECT, args -> Log.i(TAG, "socket connected"));
+            socket.on(Socket.EVENT_CONNECT, args -> { connected = true; Log.i(TAG, "socket connected"); });
+            socket.on(Socket.EVENT_DISCONNECT, args -> { connected = false; Log.i(TAG, "socket disconnected"); });
             socket.on("message", args -> {
-                if (args.length > 0 && args[0] instanceof JSONObject) {
-                    handleMessage((JSONObject) args[0]);
-                }
+                if (args.length > 0 && args[0] instanceof JSONObject) handleMessage((JSONObject) args[0]);
             });
             socket.on(Socket.EVENT_CONNECT_ERROR, args -> {
+                connected = false;
                 String err = args.length > 0 ? String.valueOf(args[0]) : "";
                 Log.w(TAG, "connect_error: " + err);
                 if (err.contains("Invalid token") || err.contains("Authentication")) {
@@ -198,6 +227,8 @@ public class ChatForegroundService extends Service {
 
     @Override
     public void onDestroy() {
+        running = false;
+        connected = false;
         if (socket != null) {
             socket.off();
             socket.disconnect();
@@ -208,7 +239,5 @@ public class ChatForegroundService extends Service {
     }
 
     @Override
-    public IBinder onBind(Intent intent) {
-        return null;
-    }
+    public IBinder onBind(Intent intent) { return null; }
 }
