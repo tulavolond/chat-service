@@ -5,6 +5,7 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
@@ -17,8 +18,11 @@ import androidx.core.app.NotificationCompat;
 import org.json.JSONObject;
 
 import java.net.URI;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import io.socket.client.IO;
 import io.socket.client.Socket;
@@ -31,25 +35,54 @@ public class ChatForegroundService extends Service {
     private static final String SERVER_URL = "https://chat.t2020.ru";
     private static final String PREFS = "chat_service";
     private static final int FG_ID = 1001;
-    private static final String FG_CHANNEL = "chat_service";
-    private static final String MSG_CHANNEL = "chat_messages";
+    private static final String FG_CHANNEL = "chat_service_v2";
+    private static final String MSG_CHANNEL = "chat_messages_v3";
+
+    private static final AtomicInteger unread = new AtomicInteger(0);
+    private static final List<Integer> shownIds = new ArrayList<>();
 
     private Socket socket;
     private long myUserId = -1;
     private int notifId = 2000;
     private static long lastAuthNotify = 0;
 
+    public static void setBadge(Context ctx, int count) {
+        int n = Math.max(0, count);
+        unread.set(n);
+        BadgeHelper.set(ctx.getApplicationContext(), n);
+        if (n == 0) clearShown(ctx);
+    }
+
+    public static void clearBadge(Context ctx) {
+        setBadge(ctx, 0);
+    }
+
+    private static void clearShown(Context ctx) {
+        try {
+            NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+            synchronized (shownIds) {
+                for (Integer id : shownIds) {
+                    try { nm.cancel(id); } catch (Exception ignored) {}
+                }
+                shownIds.clear();
+            }
+        } catch (Exception ignored) {}
+    }
+
     @Override
     public void onCreate() {
         super.onCreate();
         if (Build.VERSION.SDK_INT >= 26) {
             NotificationManager nm = getSystemService(NotificationManager.class);
-            NotificationChannel fg = new NotificationChannel(
-                    FG_CHANNEL, "Соединение", NotificationManager.IMPORTANCE_MIN);
+            NotificationChannel fg = new NotificationChannel(FG_CHANNEL, "Соединение", NotificationManager.IMPORTANCE_LOW);
             fg.setShowBadge(false);
             nm.createNotificationChannel(fg);
-            nm.createNotificationChannel(new NotificationChannel(
-                    MSG_CHANNEL, "Сообщения", NotificationManager.IMPORTANCE_HIGH));
+
+            NotificationChannel msg = new NotificationChannel(MSG_CHANNEL, "Сообщения", NotificationManager.IMPORTANCE_HIGH);
+            msg.setShowBadge(true);
+            msg.enableLights(true);
+            msg.enableVibration(true);
+            nm.createNotificationChannel(msg);
         }
     }
 
@@ -73,7 +106,7 @@ public class ChatForegroundService extends Service {
                 .setContentTitle("Chat T2020")
                 .setContentText("На связи — уведомления включены")
                 .setOngoing(true)
-                .setPriority(NotificationCompat.PRIORITY_MIN)
+                .setPriority(NotificationCompat.PRIORITY_LOW)
                 .build();
         if (Build.VERSION.SDK_INT >= 34) {
             startForeground(FG_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING);
@@ -97,8 +130,8 @@ public class ChatForegroundService extends Service {
             opts.transports = new String[]{"websocket"};
             opts.forceNew = true;
             opts.reconnection = true;
-            opts.reconnectionDelay = 2000;
-            opts.reconnectionDelayMax = 30000;
+            opts.reconnectionDelay = 3000;
+            opts.reconnectionDelayMax = 60000;
             opts.timeout = 20000;
 
             socket = IO.socket(URI.create(SERVER_URL), opts);
@@ -112,16 +145,12 @@ public class ChatForegroundService extends Service {
                 String err = args.length > 0 ? String.valueOf(args[0]) : "";
                 Log.w(TAG, "connect_error: " + err);
                 if (err.contains("Invalid token") || err.contains("Authentication")) {
-                    // Токен устарел: стираем его, чтобы сервис не пытался
-                    // подключаться со старым токеном при каждом перезапуске.
-                    getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-                            .remove("token").remove("userId").apply();
-                    // Уведомление показываем не чаще раза в час — без спама.
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().remove("token").remove("userId").apply();
                     long now = System.currentTimeMillis();
                     if (now - lastAuthNotify > 3600000L) {
                         lastAuthNotify = now;
                         showMessageNotification("Chat T2020",
-                                "Сессия истекла — откройте приложение и войдите снова");
+                                "Сессия истекла — откройте приложение и войдите снова", unread.get());
                     }
                     stopSelf();
                 }
@@ -134,31 +163,37 @@ public class ChatForegroundService extends Service {
 
     private void handleMessage(JSONObject m) {
         try {
-            if (appInForeground) return; // приложение открыто — сообщение и так видно
+            if (appInForeground) return;
             long userId = m.optLong("userId", -1);
-            if (myUserId != -1 && userId == myUserId) return; // свои сообщения не пушим
+            if (myUserId != -1 && userId == myUserId) return;
             String username = m.optString("username", "Сообщение");
             String text = m.optString("text", "");
             if (text.isEmpty()) return;
-            showMessageNotification(username, text);
+            int n = unread.incrementAndGet();
+            BadgeHelper.set(getApplicationContext(), n);
+            showMessageNotification(username, text, n);
         } catch (Exception e) {
             Log.e(TAG, "handleMessage", e);
         }
     }
 
-    private void showMessageNotification(String title, String text) {
+    private void showMessageNotification(String title, String text, int number) {
         Intent open = new Intent(this, MainActivity.class);
         PendingIntent pi = PendingIntent.getActivity(this, 0, open,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        int id = notifId++;
         Notification n = new NotificationCompat.Builder(this, MSG_CHANNEL)
                 .setSmallIcon(R.drawable.ic_stat_chat)
                 .setContentTitle(title)
                 .setContentText(text)
                 .setStyle(new NotificationCompat.BigTextStyle().bigText(text))
+                .setNumber(Math.max(1, number))
+                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
                 .setAutoCancel(true)
                 .setContentIntent(pi)
                 .build();
-        getSystemService(NotificationManager.class).notify(notifId++, n);
+        getSystemService(NotificationManager.class).notify(id, n);
+        synchronized (shownIds) { shownIds.add(id); }
     }
 
     @Override

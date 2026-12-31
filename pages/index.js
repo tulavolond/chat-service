@@ -450,6 +450,10 @@ export default function Home({ theme, setTheme }) {
   const peerOnline = active && active.type === 'dm' ? online.includes(Number(active.peer?.id)) : false;
   const media = useMemo(() => messages.filter((m) => m.imageUrl && !m.deleted), [messages]);
   const totalUnread = rooms.reduce((s, r) => s + (r.unreadCount || 0), 0);
+    useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
+    ChatService.setBadge({ count: totalUnread }).catch(() => {});
+  }, [totalUnread]);
   const subtitle = typing.length
     ? `${typing.join(', ')} печатает…`
     : active?.type === 'dm' ? (peerOnline ? 'в сети' : 'не в сети') : 'Общая комната';

@@ -386,6 +386,19 @@ public class ChatServicePlugin extends Plugin {
         });
     }
 
+    @PluginMethod
+    public void setBadge(PluginCall call) {
+        Integer c = call.getInt("count", 0);
+        ChatForegroundService.setBadge(getContext(), c == null ? 0 : c);
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void clearBadge(PluginCall call) {
+        ChatForegroundService.clearBadge(getContext());
+        call.resolve();
+    }
+
     private SharedPreferences prefs() {
         return getContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
     }
