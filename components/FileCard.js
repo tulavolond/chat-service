@@ -16,8 +16,6 @@ const ICONS = [
   [/\.(ppt|pptx|odp)$/i, '📽', 'PPT'],
   [/\.pdf$/i, '📕', 'PDF'],
   [/\.(zip|rar|7z|tar|gz)$/i, '🗜', 'ZIP'],
-  [/\.(mp3|wav|ogg|m4a|flac)$/i, '🎵', 'AUDIO'],
-  [/\.(mp4|mkv|avi|mov|webm)$/i, '🎬', 'VIDEO'],
   [/\.(txt|md|log)$/i, '📝', 'TXT'],
   [/\.(js|ts|jsx|tsx|json|html|htm|css|py|java|sql|sh|xml|yml|yaml)$/i, '⌨️', 'CODE'],
 ];
@@ -39,16 +37,14 @@ export default function FileCard({ url, name, size, mime, notify }) {
       const a = document.createElement('a');
       a.href = abs; a.download = safeName;
       document.body.appendChild(a); a.click(); a.remove();
-      setDone('Файл сохранён');
-      setTimeout(() => setDone(''), 4000);
+      setDone('Файл сохранён'); setTimeout(() => setDone(''), 4000);
       return;
     }
     setBusy('save');
     try {
       const r = await ChatService.saveFile({ url: abs, name: safeName, mime: mime || 'application/octet-stream' });
-      const where = (r && r.path) || 'Download/Chat T2020';
       setDone('Сохранено');
-      notify?.('Файл сохранён: ' + where);
+      notify?.('Файл сохранён: ' + ((r && r.path) || 'Download/Chat T2020'));
       setTimeout(() => setDone(''), 5000);
     } catch (e) {
       notify?.('Не удалось сохранить: ' + String((e && e.message) || e), 'err');
@@ -76,13 +72,9 @@ export default function FileCard({ url, name, size, mime, notify }) {
         <span className="fc-meta">{tag} · {fmt(size)}{done ? ` · ${done}` : ''}</span>
       </span>
       <span className="fc-actions">
-        <button className="fc-btn" onClick={save} disabled={!!busy} title="Скачать">
-          {busy === 'save' ? '…' : '⬇'}
-        </button>
+        <button className="fc-btn" onClick={save} disabled={!!busy} title="Скачать">{busy === 'save' ? '…' : '⬇'}</button>
         {isApk && native ? (
-          <button className="fc-btn install" onClick={install} disabled={!!busy} title="Установить приложение">
-            {busy === 'install' ? '…' : '⚙'}
-          </button>
+          <button className="fc-btn install" onClick={install} disabled={!!busy} title="Установить">{busy === 'install' ? '…' : '⚙'}</button>
         ) : null}
       </span>
       <style jsx>{`

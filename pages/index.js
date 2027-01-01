@@ -12,6 +12,7 @@ import FileCard from '../components/FileCard';
 import VoicePlayer from '../components/VoicePlayer';
 import VoiceRecorder from '../components/VoiceRecorder';
 import PinnedBar from '../components/PinnedBar';
+import MediaCard from '../components/MediaCard';
 
 const ADMIN_EMAIL = 'admin@t2020.ru';
 const URL_RE = /(https?:\/\/[^\s<>"']+)/i;
@@ -634,8 +635,20 @@ export default function Home({ theme, setTheme }) {
   const pickAnyFile = async (file) => {
     if (!file) return;
     if (/^image\//i.test(file.type || '')) { await pickImage(file); return; }
-    if (file.size > 100 * 1024 * 1024) { notify('Файл больше 100 МБ', 'err'); return; }
-    const p = { file, name: file.name || 'file.bin', size: file.size, mime: file.type || 'application/octet-stream' };
+    const isMedia = /^(audio|video)\//i.test(file.type || '');
+    const limit = isMedia ? 500 * 1024 * 1024 : 25 * 1024 * 1024;
+    if (file.size > limit) { notify(`Файл больше ${isMedia ? '500' : '25'} МБ`, 'err'); return; }
+    if (isMedia && file.size > 25 * 1024 * 1024) {
+      const ok = window.confirm(
+        `Файл ${kb(file.size)} будет доступен для скачивания и просмотра 7 дней, затем автоматически удалится.\nПродолжить?`
+      );
+      if (!ok) return;
+    }
+    const p = {
+      file, name: file.name || 'file.bin', size: file.size,
+      mime: file.type || 'application/octet-stream', media: isMedia,
+      expiresAt: isMedia && file.size > 25 * 1024 * 1024 ? new Date(Date.now() + 7 * 864e5).toISOString() : null,
+    };
     fileAttachRef.current = p; setFileAttach(p);
     notify(`Файл готов: ${p.name} · ${kb(p.size)}`);
   };
@@ -678,6 +691,7 @@ export default function Home({ theme, setTheme }) {
     const clientId = `c${Date.now()}${Math.random().toString(16).slice(2, 8)}`;
     let imageUrl = null, imageFullUrl = null, fileUrl = null, fileName = null, fileSize = null, fileMime = null;
     let audioUrl = null, audioDuration = null;
+    let fileExpiresAt = null;
 
     const hasOrig = !!(attach && attach.original);
     const steps = (attach ? (hasOrig ? 2 : 1) : 0) + (fileAtt ? 1 : 0) + (voiceAtt ? 1 : 0);
@@ -696,11 +710,14 @@ export default function Home({ theme, setTheme }) {
         }
       }
       if (fileAtt) {
+        const endpoint = fileAtt.media ? '/api/upload-media' : '/api/upload-file';
         const d3 = await xhrUpload({
-          path: '/api/upload-file', blob: fileAtt.file, onProgress: prog,
+          path: endpoint, blob: fileAtt.file, onProgress: prog,
           headers: { 'x-file-name': encodeURIComponent(fileAtt.name), 'x-file-type': fileAtt.mime },
         });
-        fileUrl = d3.url; fileName = d3.name; fileSize = d3.size; fileMime = d3.mime; step++;
+        fileUrl = d3.url; fileName = d3.name; fileSize = d3.size; fileMime = d3.mime;
+        fileExpiresAt = d3.expiresAt || null;
+        step++;
       }
       if (voiceAtt) {
         const d4 = await xhrUpload({
@@ -721,6 +738,7 @@ export default function Home({ theme, setTheme }) {
       id: clientId, clientId, roomId: currentRoom, userId: user.id, username: user.username,
       text: body || fallback, imageUrl, imageFullUrl, fileUrl, fileName, fileSize, fileMime,
       audioUrl, audioDuration, pinned: 0, deleted: 0, editedAt: null,
+      expiresAt: fileExpiresAt, keepFile: 0, fileExpired: 0,
       createdAt: new Date().toISOString(), pending: true,
     }]);
     socketRef.current.emit('sendMessage', {
@@ -964,7 +982,19 @@ export default function Home({ theme, setTheme }) {
                         <>
                           {m.imageUrl ? <ChatImage src={m.imageUrl} onOpen={() => setLightbox(m.imageFullUrl || m.imageUrl)} /> : null}
                           {m.audioUrl ? <VoicePlayer src={m.audioUrl} duration={m.audioDuration} mine={own} /> : null}
-                          {m.fileUrl ? <FileCard url={m.fileUrl} name={m.fileName} size={m.fileSize} mime={m.fileMime} notify={notify} /> : null}
+                          {m.fileUrl || m.fileExpired ? (
+                            /^(audio|video)\//i.test(m.fileMime || '') || m.fileExpired ? (
+                              <MediaCard
+                                url={m.fileUrl} name={m.fileName} size={m.fileSize} mime={m.fileMime}
+                                expiresAt={m.expiresAt} keepFile={m.keepFile} expired={m.fileExpired}
+                                mine={own} canKeep={own || isAdmin}
+                                onKeep={(keep) => socketRef.current?.emit('keepFile', { id: m.id, keep })}
+                                notify={notify}
+                              />
+                            ) : (
+                              <FileCard url={m.fileUrl} name={m.fileName} size={m.fileSize} mime={m.fileMime} notify={notify} />
+                            )
+                          ) : null}
                           {m.text && !skipText ? <RichText text={m.text} /> : null}
                           {link ? <LinkCard url={link[0]} /> : null}
                         </>
