@@ -17,12 +17,21 @@ function selectOf(set) {
   const hasFull = set.has('image_full_url');
   const hasDel = set.has('deleted');
   const hasEdit = set.has('edited_at');
+  const hasFile = set.has('file_url');
   const imgExpr = hasImg ? (hasDel ? 'CASE WHEN deleted=1 THEN NULL ELSE image_url END' : 'image_url') : 'NULL';
   const fullExpr = hasFull ? (hasDel ? 'CASE WHEN deleted=1 THEN NULL ELSE image_full_url END' : 'image_full_url') : 'NULL';
+  const fileExpr = hasFile ? (hasDel ? 'CASE WHEN deleted=1 THEN NULL ELSE file_url END' : 'file_url') : 'NULL';
+  const fileNameExpr = hasFile && set.has('file_name') ? (hasDel ? 'CASE WHEN deleted=1 THEN NULL ELSE file_name END' : 'file_name') : 'NULL';
+  const fileSizeExpr = hasFile && set.has('file_size') ? (hasDel ? 'CASE WHEN deleted=1 THEN NULL ELSE file_size END' : 'file_size') : 'NULL';
+  const fileMimeExpr = hasFile && set.has('file_mime') ? (hasDel ? 'CASE WHEN deleted=1 THEN NULL ELSE file_mime END' : 'file_mime') : 'NULL';
   return `id, room_id AS roomId, user_id AS userId, username,
     ${hasDel ? "CASE WHEN deleted=1 THEN '' ELSE text END" : 'text'} AS text,
     ${imgExpr} AS imageUrl,
     ${fullExpr} AS imageFullUrl,
+    ${fileExpr} AS fileUrl,
+    ${fileNameExpr} AS fileName,
+    ${fileSizeExpr} AS fileSize,
+    ${fileMimeExpr} AS fileMime,
     ${hasDel ? 'deleted' : '0'} AS deleted,
     ${hasEdit ? 'edited_at' : 'NULL'} AS editedAt,
     created_at AS createdAt`;

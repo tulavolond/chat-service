@@ -36,16 +36,22 @@ async function serveUpload(req, res, urlPath) {
   try {
     const st = await fsp.stat(abs);
     if (!st.isFile()) throw new Error('not a file');
-    const type = MIME[path.extname(abs).toLowerCase()] || 'application/octet-stream';
+    const isFileArea = rel.startsWith('files/');
+    const ext = path.extname(abs).toLowerCase();
+    const type = isFileArea ? 'application/octet-stream' : (MIME[ext] || 'application/octet-stream');
     const etag = `W/"${st.size}-${Math.round(st.mtimeMs)}"`;
     if (req.headers['if-none-match'] === etag) { res.writeHead(304).end(); return; }
-    res.writeHead(200, {
+    const headers = {
       'Content-Type': type,
       'Content-Length': st.size,
       'Cache-Control': 'public, max-age=31536000, immutable',
       ETag: etag,
       'X-Content-Type-Options': 'nosniff',
-    });
+    };
+    if (isFileArea) {
+      headers['Content-Disposition'] = `attachment; filename="${path.basename(abs).replace(/"/g, '')}"`;
+    }
+    res.writeHead(200, headers);
     if (req.method === 'HEAD') { res.end(); return; }
     const stream = fs.createReadStream(abs);
     stream.on('error', () => { try { res.destroy(); } catch (e) {} });
@@ -68,6 +74,19 @@ async function ensureSchema(pool) {
     await pool.query('ALTER TABLE messages ADD COLUMN image_full_url VARCHAR(255) DEFAULT NULL');
     console.log('schema: + messages.image_full_url');
   }
+
+  for (const [col, ddl] of [
+    ['file_url', 'file_url VARCHAR(255) DEFAULT NULL'],
+    ['file_name', 'file_name VARCHAR(255) DEFAULT NULL'],
+    ['file_size', 'file_size BIGINT UNSIGNED DEFAULT NULL'],
+    ['file_mime', 'file_mime VARCHAR(120) DEFAULT NULL'],
+  ]) {
+    if (!(await has('messages', col))) {
+      await pool.query(`ALTER TABLE messages ADD COLUMN ${ddl}`);
+      console.log('schema: + messages.' + col);
+    }
+  }  
+
   if (!(await has('messages', 'image_url'))) {
     await pool.query('ALTER TABLE messages ADD COLUMN image_url VARCHAR(255) DEFAULT NULL');
     console.log('schema: + messages.image_url');
@@ -197,31 +216,39 @@ app.prepare().then(async () => {
 
     socket.on('sendMessage', async (payload) => {
       try {
-        const { roomId, text, imageUrl, imageFullUrl, clientId } = payload || {};
+        const { roomId, text, imageUrl, imageFullUrl, fileUrl, fileName, fileSize, fileMime, clientId } = payload || {};
         const clean = String(text || '').slice(0, 4000).trim();
-        const RE = /^\/uploads\/\d{4}-\d{2}\/[a-f0-9]{32}\.(jpg|png|webp)$/;
+        const IMG_RE = /^\/uploads\/\d{4}-\d{2}\/[a-f0-9]{32}\.(jpg|png|webp)$/;
+        const FILE_RE = /^\/uploads\/files\/\d{4}-\d{2}\/[a-f0-9]{32}\.[a-z0-9]{1,8}$/;
         let img = imageUrl ? String(imageUrl).slice(0, 255) : null;
-        if (img && !RE.test(img)) img = null;
+        if (img && !IMG_RE.test(img)) img = null;
         let full = imageFullUrl ? String(imageFullUrl).slice(0, 255) : null;
-        if (full && !RE.test(full)) full = null;
-        if (!(await canAccess(user.id, roomId))) return socket.emit('error', { message: 'Нет доступа к комнате' });
-        if (!clean && !img) return socket.emit('error', { message: 'Пустое сообщение' });
+        if (full && !IMG_RE.test(full)) full = null;
+        let fUrl = fileUrl ? String(fileUrl).slice(0, 255) : null;
+        if (fUrl && !FILE_RE.test(fUrl)) fUrl = null;
+        const fName = fUrl ? String(fileName || 'file.bin').slice(0, 180) : null;
+        const fSize = fUrl ? Math.max(0, Math.min(Number(fileSize) || 0, 25 * 1024 * 1024)) : null;
+        const fMime = fUrl ? String(fileMime || 'application/octet-stream').slice(0, 120) : null;
 
-        const stored = clean || (img ? '📷 Фото' : '');
+        if (!(await canAccess(user.id, roomId))) return socket.emit('error', { message: 'Нет доступа к комнате' });
+        if (!clean && !img && !fUrl) return socket.emit('error', { message: 'Пустое сообщение' });
+
+        const stored = clean || (img ? '📷 Фото' : `📎 ${fName}`);
         const [r] = await pool.execute(
-          'INSERT INTO messages (room_id, user_id, username, text, image_url, image_full_url) VALUES (?,?,?,?,?,?)',
-          [roomId, user.id, user.username, stored, img, full]
+          'INSERT INTO messages (room_id, user_id, username, text, image_url, image_full_url, file_url, file_name, file_size, file_mime) VALUES (?,?,?,?,?,?,?,?,?,?)',
+          [roomId, user.id, user.username, stored, img, full, fUrl, fName, fSize, fMime]
         );
+        const createdAt = new Date().toISOString();
         io.to(roomId).emit('message', {
           id: r.insertId, roomId, userId: user.id, username: user.username,
-          text: stored, imageUrl: img, imageFullUrl: full, deleted: 0, editedAt: null,
-          createdAt: new Date().toISOString(), clientId: clientId || null,
+          text: stored, imageUrl: img, imageFullUrl: full,
+          fileUrl: fUrl, fileName: fName, fileSize: fSize, fileMime: fMime,
+          deleted: 0, editedAt: null, createdAt, clientId: clientId || null,
         });
         const notifyPayload = {
           messageId: r.insertId, roomId,
           type: isDm(roomId) ? 'dm' : 'room',
-          fromId: user.id, from: user.username,
-          text: stored, createdAt: new Date().toISOString(),
+          fromId: user.id, from: user.username, text: stored, createdAt,
         };
         if (isDm(roomId)) {
           const recipient = dmParts(roomId).find((x) => x !== Number(user.id));

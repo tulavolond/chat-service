@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Capacitor, registerPlugin } from '@capacitor/core';
-
-const ChatService = registerPlugin('ChatService');
+import { Capacitor } from '@capacitor/core';
+import { ChatService } from '../lib/chat-service';
 
 const hue = (s) => {
   let h = 0;
@@ -271,6 +270,16 @@ export default function AppMenu({
               «Уведомления и строка состояния → Значки на иконках приложений».
             </p>
           </section>
+
+          <section className="t2-group">
+            <div className="t2-group-title">О приложении</div>
+            <p className="t2-note">
+              Chat T2020 — семейный мессенджер на своём сервере. Идея и эксплуатация — tulavolond,
+              код реализован в соавторстве с Claude (Anthropic).
+            </p>
+            <a className="t2-menu-btn" href="https://claude.ai" target="_blank" rel="noreferrer noopener"
+               style={{display:'block',textDecoration:'none'}}>↗ Claude — соавтор кода</a>
+          </section>          
 
           <section className="t2-group">
             <div className="t2-group-title">Аккаунт</div>

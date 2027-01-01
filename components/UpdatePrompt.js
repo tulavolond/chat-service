@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Capacitor, registerPlugin } from '@capacitor/core';
+import { Capacitor } from '@capacitor/core';
+import { ChatService } from '../lib/chat-service';
 
-const ChatService = registerPlugin('ChatService');
 const mb = (n) => (n > 0 ? `${(n / 1048576).toFixed(1)} МБ` : '—');
 
 export default function UpdatePrompt({ notify }) {

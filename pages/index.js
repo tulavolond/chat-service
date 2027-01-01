@@ -2,13 +2,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/router';
 import Head from 'next/head';
 import { io } from 'socket.io-client';
-import { Capacitor, registerPlugin } from '@capacitor/core';
+import { Capacitor } from '@capacitor/core';
 import { useAuth } from '../lib/auth-context';
 import AppMenu from '../components/AppMenu';
 import ImageViewer from '../components/ImageViewer';
 import UpdatePrompt from '../components/UpdatePrompt';
+import { ChatService } from '../lib/chat-service';
+import FileCard from '../components/FileCard';
 
-const ChatService = registerPlugin('ChatService');
 const ADMIN_EMAIL = 'admin@t2020.ru';
 
 const URL_RE = /(https?:\/\/[^\s<>"']+)/i;
@@ -217,6 +218,7 @@ export default function Home({ theme, setTheme }) {
   const [messages, setMessages] = useState([]);
   const [text, setText] = useState('');
   const [pending, setPending] = useState(null);
+  const [fileAttach, setFileAttach] = useState(null);
   const [uploadPct, setUploadPct] = useState(0);
   const [connected, setConnected] = useState(false);
   const [loadingMsgs, setLoadingMsgs] = useState(false);
@@ -254,6 +256,7 @@ export default function Home({ theme, setTheme }) {
   const endRef = useRef(null);
   const fileRef = useRef(null);
   const camRef = useRef(null);
+  const anyRef = useRef(null);  
   const taRef = useRef(null);
   const typingTimer = useRef(null);
   const roomRef = useRef(currentRoom);
@@ -262,6 +265,7 @@ export default function Home({ theme, setTheme }) {
   const volRef = useRef(volume);
   const undoRef = useRef(null);
   const pendingRef = useRef(null);
+  const fileAttachRef = useRef(null);  
   const deletingRef = useRef(false);
 
   useEffect(() => {
@@ -317,6 +321,8 @@ export default function Home({ theme, setTheme }) {
     if (pendingRef.current?.preview) URL.revokeObjectURL(pendingRef.current.preview);
     pendingRef.current = null;
     setPending(null);
+    fileAttachRef.current = null;
+    setFileAttach(null);
     setUploadPct(0);
   }, []);
 
@@ -408,7 +414,7 @@ export default function Home({ theme, setTheme }) {
     socket.on('messageEdited', ({ id, text: t, editedAt }) =>
       setMessages((prev) => prev.map((m) => (m.id === id ? { ...m, text: t, editedAt } : m))));
     socket.on('messageDeleted', ({ id }) =>
-      setMessages((prev) => prev.map((m) => (m.id === id ? { ...m, deleted: 1, text: '', imageUrl: null, imageFullUrl: null } : m))));
+      setMessages((prev) => prev.map((m) => (m.id === id ? { ...m, deleted: 1, text: '', imageUrl: null, imageFullUrl: null, fileUrl: null, fileName: null, fileSize: null, fileMime: null } : m))));
     socket.on('messageRestored', (msg) =>
       setMessages((prev) => prev.map((m) => (m.id === msg.id ? { ...msg } : m))));
 
@@ -622,6 +628,37 @@ export default function Home({ theme, setTheme }) {
     }
   };
 
+  const pickAnyFile = async (file) => {
+    if (!file) return;
+    if (/^image\//i.test(file.type || '')) { await pickImage(file); return; }
+    if (file.size > 25 * 1024 * 1024) { notify('Файл больше 25 МБ', 'err'); return; }
+    const p = { file, name: file.name || 'file.bin', size: file.size, mime: file.type || 'application/octet-stream' };
+    fileAttachRef.current = p;
+    setFileAttach(p);
+    notify(`Файл готов: ${p.name} · ${kb(p.size)}`);
+  };
+
+  const uploadFile = (p, onProgress) => new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/upload-file');
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    xhr.setRequestHeader('Authorization', `Bearer ${token()}`);
+    xhr.setRequestHeader('x-file-name', encodeURIComponent(p.name));
+    xhr.setRequestHeader('x-file-type', p.mime);
+    xhr.timeout = 180000;
+    xhr.upload.onprogress = (e) => { if (e.lengthComputable) onProgress(Math.round((e.loaded / e.total) * 100)); };
+    xhr.onload = () => {
+      let d = {};
+      try { d = JSON.parse(xhr.responseText || '{}'); } catch (e) {}
+      if (xhr.status >= 200 && xhr.status < 300 && d.url) return resolve(d);
+      if (xhr.status === 413) return reject(new Error('Сервер отклонил файл: больше 25 МБ'));
+      reject(new Error(d.error || `Ошибка загрузки (${xhr.status})`));
+    };
+    xhr.onerror = () => reject(new Error('Сеть оборвалась при загрузке файла'));
+    xhr.ontimeout = () => reject(new Error('Файл загружался слишком долго'));
+    xhr.send(p.file);
+  });
+
   const openCamera = async () => {
     if (!Capacitor.isNativePlatform()) { camRef.current?.click(); return; }
     try {
@@ -646,41 +683,50 @@ export default function Home({ theme, setTheme }) {
 
   const send = async () => {
     const body = text.trim();
-    if ((!body && !pending) || !socketRef.current || !connected) return;
-    const clientId = `c${Date.now()}${Math.random().toString(16).slice(2, 8)}`;
-    let imageUrl = null;
-    let imageFullUrl = null;
     const attach = pendingRef.current;
+    const fileAtt = fileAttachRef.current;
+    if ((!body && !attach && !fileAtt) || !socketRef.current || !connected) return;
+    const clientId = `c${Date.now()}${Math.random().toString(16).slice(2, 8)}`;
+    let imageUrl = null, imageFullUrl = null, fileUrl = null, fileName = null, fileSize = null, fileMime = null;
+    const hasOrig = !!(attach && attach.original);
+    const steps = (attach ? (hasOrig ? 2 : 1) : 0) + (fileAtt ? 1 : 0);
+    let step = 0;
+    const prog = (p) => setUploadPct(Math.round(((step + p / 100) / Math.max(1, steps)) * 100));
 
-    if (attach) {
-      const hasOrig = !!attach.original;
-      setUploading(true);
-      setUploadPct(0);
-      try {
-        const d1 = await uploadBlob(attach.blob, (p) => setUploadPct(hasOrig ? Math.round(p / 2) : p));
+    if (attach || fileAtt) { setUploading(true); setUploadPct(0); }
+    try {
+      if (attach) {
+        const d1 = await uploadBlob(attach.blob, prog);
         imageUrl = d1.url;
-      } catch (e) {
-        setUploading(false);
-        setUploadPct(0);
-        notify((e && e.message) || 'Не удалось загрузить фото', 'err');
-        return;
+        step++;
+        if (hasOrig) {
+          try { const d2 = await uploadBlob(attach.original, prog); imageFullUrl = d2.url; } catch (e) { imageFullUrl = null; }
+          step++;
+        }
       }
-      if (hasOrig) {
-        try {
-          const d2 = await uploadBlob(attach.original, (p) => setUploadPct(50 + Math.round(p / 2)));
-          imageFullUrl = d2.url;
-        } catch (e) { imageFullUrl = null; }
+      if (fileAtt) {
+        const d3 = await uploadFile(fileAtt, prog);
+        fileUrl = d3.url; fileName = d3.name; fileSize = d3.size; fileMime = d3.mime;
+        step++;
       }
+    } catch (e) {
       setUploading(false);
       setUploadPct(0);
+      notify((e && e.message) || 'Не удалось загрузить вложение', 'err');
+      return;
     }
+    setUploading(false);
+    setUploadPct(0);
 
     setMessages((p) => [...p, {
       id: clientId, clientId, roomId: currentRoom, userId: user.id, username: user.username,
-      text: body || (imageUrl ? '📷 Фото' : ''), imageUrl, imageFullUrl, deleted: 0, editedAt: null,
-      createdAt: new Date().toISOString(), pending: true,
+      text: body || (imageUrl ? '📷 Фото' : `📎 ${fileName}`),
+      imageUrl, imageFullUrl, fileUrl, fileName, fileSize, fileMime,
+      deleted: 0, editedAt: null, createdAt: new Date().toISOString(), pending: true,
     }]);
-    socketRef.current.emit('sendMessage', { roomId: currentRoom, text: body, imageUrl, imageFullUrl, clientId });
+    socketRef.current.emit('sendMessage', {
+      roomId: currentRoom, text: body, imageUrl, imageFullUrl, fileUrl, fileName, fileSize, fileMime, clientId,
+    });
     socketRef.current.emit('stopTyping', { roomId: currentRoom });
     setText('');
     clearPending();
@@ -688,7 +734,7 @@ export default function Home({ theme, setTheme }) {
     if (soundRef.current) blip('out', volRef.current);
     setTimeout(() => {
       setMessages((p) => p.map((m) => (m.clientId === clientId && m.pending ? { ...m, failed: true, pending: false } : m)));
-    }, 20000);
+    }, 25000);
   };
 
   const onType = (e) => {
@@ -904,7 +950,8 @@ export default function Home({ theme, setTheme }) {
                       ) : (
                         <>
                           {m.imageUrl ? <ChatImage src={m.imageUrl} onOpen={() => setLightbox(m.imageFullUrl || m.imageUrl)} /> : null}
-                          {m.text && m.text !== '📷 Фото' ? <RichText text={m.text} /> : (m.imageUrl ? <div className="t2-text">📷 Фото</div> : null)}
+                          {m.fileUrl ? <FileCard url={m.fileUrl} name={m.fileName} size={m.fileSize} mime={m.fileMime} /> : null}                            
+                          {m.text && m.text !== '📷 Фото' && !(m.fileUrl && m.text === `📎 ${m.fileName}`) ? <RichText text={m.text} /> : (m.imageUrl ? <div className="t2-text">📷 Фото</div> : null)}
                           {link ? <LinkCard url={link[0]} /> : null}
                         </>
                       )}
@@ -946,17 +993,24 @@ export default function Home({ theme, setTheme }) {
                 <button className="t2-btn ghost" onClick={clearPending} disabled={uploading}>Убрать</button>
               </div>
             ) : null}
+            {fileAttach ? (
+              <div className="t2-attach">
+                <span className="t2-attach-ico" aria-hidden="true">📎</span>
+                <span>{fileAttach.name} · {kb(fileAttach.size)}{uploading && uploadPct > 0 ? ` · ${uploadPct}%` : ' · готово'}</span>
+                <button className="t2-btn ghost" onClick={() => { fileAttachRef.current = null; setFileAttach(null); }} disabled={uploading}>Убрать</button>
+              </div>
+            ) : null}            
             {uploading && uploadPct > 0 ? (
               <div className="t2-progress"><i style={{ width: `${uploadPct}%` }} /></div>
             ) : null}
             <div className="t2-inputrow">
-              <button className="t2-iconbtn" title="Фото из галереи" onClick={() => fileRef.current?.click()} disabled={uploading}>🖼</button>
+              <button className="t2-iconbtn" title="Прикрепить файл или фото" onClick={() => anyRef.current?.click()} disabled={uploading}>➕</button>
               <button className="t2-iconbtn" title="Снять камерой" onClick={openCamera} disabled={uploading}>📷</button>
               <textarea ref={taRef} className="t2-textarea t2-scroll" rows={1} value={text} onChange={onType}
                 onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } }}
                 onPaste={(e) => { const f = [...(e.clipboardData?.files || [])].find((x) => /^image\//.test(x.type)); if (f) { e.preventDefault(); pickImage(f); } }}
                 placeholder={connected ? `Сообщение в ${active?.type === 'dm' ? title : '#' + currentRoom}…` : 'Подключение…'} />
-              <button className="t2-send" onClick={send} disabled={!connected || uploading || (!text.trim() && !pending)} title="Отправить">
+              <button className="t2-send" onClick={send} disabled={!connected || uploading || (!text.trim() && !pending && !fileAttach)} title="Отправить">
                 {uploading ? '…' : '➤'}
               </button>
             </div>
@@ -964,6 +1018,8 @@ export default function Home({ theme, setTheme }) {
               onChange={(e) => { const f = e.target.files && e.target.files[0]; e.target.value = ''; pickImage(f); }} />
             <input ref={camRef} className="t2-file" type="file" accept="image/*" capture="environment"
               onChange={(e) => { const f = e.target.files && e.target.files[0]; e.target.value = ''; pickImage(f); }} />
+            <input ref={anyRef} className="t2-file" type="file"
+              onChange={(e) => { const f = e.target.files && e.target.files[0]; e.target.value = ''; pickAnyFile(f); }} />              
           </div>
         </main>
       </div>

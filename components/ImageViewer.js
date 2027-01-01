@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Capacitor, registerPlugin } from '@capacitor/core';
+import { Capacitor } from '@capacitor/core';
+import { ChatService } from '../lib/chat-service';
 
-const ChatService = registerPlugin('ChatService');
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 const distance = (t) => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
 
