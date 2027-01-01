@@ -163,6 +163,7 @@ app.prepare().then(async () => {
     try {
       const rooms = await userRooms(user.id);
       rooms.forEach((r) => socket.join(r));
+      socket.join('user:' + user.id); // личная комната для адресных пушей
       socket.emit('roomsReady', { rooms });
     } catch (e) { console.error('auto-join error:', e); }
 
@@ -216,6 +217,18 @@ app.prepare().then(async () => {
           text: stored, imageUrl: img, imageFullUrl: full, deleted: 0, editedAt: null,
           createdAt: new Date().toISOString(), clientId: clientId || null,
         });
+        const notifyPayload = {
+          messageId: r.insertId, roomId,
+          type: isDm(roomId) ? 'dm' : 'room',
+          fromId: user.id, from: user.username,
+          text: stored, createdAt: new Date().toISOString(),
+        };
+        if (isDm(roomId)) {
+          const recipient = dmParts(roomId).find((x) => x !== Number(user.id));
+          if (recipient) io.to('user:' + recipient).emit('notify', notifyPayload);
+        } else {
+          io.to(roomId).emit('notify', notifyPayload);
+        }
       } catch (err) {
         console.error('sendMessage error:', err);
         socket.emit('error', { message: 'Не удалось сохранить сообщение' });

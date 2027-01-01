@@ -57,7 +57,6 @@ public class ChatForegroundService extends Service {
             NotificationChannel fg = new NotificationChannel(FG_CHANNEL, "Соединение", NotificationManager.IMPORTANCE_LOW);
             fg.setShowBadge(false);
             nm.createNotificationChannel(fg);
-
             NotificationChannel msg = new NotificationChannel(MSG_CHANNEL, "Сообщения", NotificationManager.IMPORTANCE_HIGH);
             msg.setShowBadge(true);
             msg.enableLights(true);
@@ -77,14 +76,12 @@ public class ChatForegroundService extends Service {
                 .setSmallIcon(R.drawable.ic_stat_chat)
                 .setContentTitle("Тест Chat T2020")
                 .setContentText("Если вы видите это — уведомления работают")
-                .setStyle(new NotificationCompat.BigTextStyle().bigText("Если вы видите это — уведомления работают. Значок должен показать 3."))
                 .setNumber(3)
                 .setCategory(NotificationCompat.CATEGORY_MESSAGE)
                 .setAutoCancel(true)
                 .setContentIntent(pi)
                 .build();
-        NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
-        nm.notify(9999, n);
+        ((NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE)).notify(9999, n);
     }
 
     public static void setBadge(Context ctx, int count) {
@@ -100,9 +97,7 @@ public class ChatForegroundService extends Service {
         try {
             NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
             synchronized (shownIds) {
-                for (Integer id : shownIds) {
-                    try { nm.cancel(id); } catch (Exception ignored) {}
-                }
+                for (Integer id : shownIds) { try { nm.cancel(id); } catch (Exception ignored) {} }
                 shownIds.clear();
             }
         } catch (Exception ignored) {}
@@ -121,10 +116,7 @@ public class ChatForegroundService extends Service {
         SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         String token = prefs.getString("token", null);
         myUserId = prefs.getLong("userId", -1);
-        if (token == null || token.isEmpty()) {
-            stopSelf();
-            return START_NOT_STICKY;
-        }
+        if (token == null || token.isEmpty()) { stopSelf(); return START_NOT_STICKY; }
         connect(token);
         return START_STICKY;
     }
@@ -146,12 +138,7 @@ public class ChatForegroundService extends Service {
 
     private void connect(String token) {
         try {
-            if (socket != null) {
-                socket.off();
-                socket.disconnect();
-                socket.close();
-                socket = null;
-            }
+            if (socket != null) { socket.off(); socket.disconnect(); socket.close(); socket = null; }
             IO.Options opts = new IO.Options();
             Map<String, String> auth = new HashMap<>();
             auth.put("token", token);
@@ -165,9 +152,9 @@ public class ChatForegroundService extends Service {
 
             socket = IO.socket(URI.create(SERVER_URL), opts);
             socket.on(Socket.EVENT_CONNECT, args -> { connected = true; Log.i(TAG, "socket connected"); });
-            socket.on(Socket.EVENT_DISCONNECT, args -> { connected = false; Log.i(TAG, "socket disconnected"); });
-            socket.on("message", args -> {
-                if (args.length > 0 && args[0] instanceof JSONObject) handleMessage((JSONObject) args[0]);
+            socket.on(Socket.EVENT_DISCONNECT, args -> { connected = false; });
+            socket.on("notify", args -> {
+                if (args.length > 0 && args[0] instanceof JSONObject) handleNotify((JSONObject) args[0]);
             });
             socket.on(Socket.EVENT_CONNECT_ERROR, args -> {
                 connected = false;
@@ -178,8 +165,7 @@ public class ChatForegroundService extends Service {
                     long now = System.currentTimeMillis();
                     if (now - lastAuthNotify > 3600000L) {
                         lastAuthNotify = now;
-                        showMessageNotification("Chat T2020",
-                                "Сессия истекла — откройте приложение и войдите снова", unread.get());
+                        showMessageNotification("Chat T2020", "Сессия истекла — откройте приложение и войдите снова", unread.get());
                     }
                     stopSelf();
                 }
@@ -190,19 +176,22 @@ public class ChatForegroundService extends Service {
         }
     }
 
-    private void handleMessage(JSONObject m) {
+    private void handleNotify(JSONObject m) {
         try {
             if (appInForeground) return;
-            long userId = m.optLong("userId", -1);
-            if (myUserId != -1 && userId == myUserId) return;
-            String username = m.optString("username", "Сообщение");
+            long fromId = m.optLong("fromId", -1);
+            if (myUserId != -1 && fromId == myUserId) return;
+            String from = m.optString("from", "Сообщение");
             String text = m.optString("text", "");
             if (text.isEmpty()) return;
+            String type = m.optString("type", "room");
+            String room = m.optString("roomId", "");
+            String title = "dm".equals(type) ? ("Личное: " + from) : ("#" + room + " · " + from);
             int n = unread.incrementAndGet();
             BadgeHelper.set(getApplicationContext(), n);
-            showMessageNotification(username, text, n);
+            showMessageNotification(title, text, n);
         } catch (Exception e) {
-            Log.e(TAG, "handleMessage", e);
+            Log.e(TAG, "handleNotify", e);
         }
     }
 
@@ -229,12 +218,7 @@ public class ChatForegroundService extends Service {
     public void onDestroy() {
         running = false;
         connected = false;
-        if (socket != null) {
-            socket.off();
-            socket.disconnect();
-            socket.close();
-            socket = null;
-        }
+        if (socket != null) { socket.off(); socket.disconnect(); socket.close(); socket = null; }
         super.onDestroy();
     }
 

@@ -9,6 +9,7 @@ import ImageViewer from '../components/ImageViewer';
 import UpdatePrompt from '../components/UpdatePrompt';
 
 const ChatService = registerPlugin('ChatService');
+const ADMIN_EMAIL = 'admin@t2020.ru';
 
 const URL_RE = /(https?:\/\/[^\s<>"']+)/i;
 const previewCache = new Map();
@@ -35,7 +36,7 @@ function blip(kind, volume) {
     g.gain.exponentialRampToValueAtTime(0.0001, t + 0.22);
     o.connect(g).connect(audioCtx.destination);
     o.start(t); o.stop(t + 0.24);
-  } catch (e) { }
+  } catch (e) {}
 }
 
 const hue = (s) => {
@@ -110,13 +111,13 @@ function uploadBlob(blob, onProgress) {
     xhr.open('POST', '/api/upload');
     xhr.setRequestHeader('Content-Type', blob.type || 'image/jpeg');
     xhr.setRequestHeader('Authorization', `Bearer ${token()}`);
-    xhr.timeout = 90000;
+    xhr.timeout = 120000;
     xhr.upload.onprogress = (e) => { if (e.lengthComputable) onProgress(Math.round((e.loaded / e.total) * 100)); };
     xhr.onload = () => {
       let d = {};
-      try { d = JSON.parse(xhr.responseText || '{}'); } catch (e) { }
+      try { d = JSON.parse(xhr.responseText || '{}'); } catch (e) {}
       if (xhr.status >= 200 && xhr.status < 300 && d.url) return resolve(d);
-      if (xhr.status === 413) return reject(new Error('Сервер отклонил фото как слишком большое. Попробуйте другое или уменьшите его.'));
+      if (xhr.status === 413) return reject(new Error('Сервер отклонил фото как слишком большое'));
       if (xhr.status === 401) return reject(new Error('Сессия истекла — войдите заново и повторите отправку'));
       reject(new Error(d.error || `Ошибка загрузки (${xhr.status})`));
     };
@@ -147,7 +148,7 @@ function ChatImage({ src, onOpen }) {
         <img className={`t2-img${state === 'ok' ? ' ok' : ''}`} src={full} alt="Фотография"
           loading="lazy" decoding="async"
           onLoad={() => setState('ok')} onError={() => setState('err')}
-          onClick={() => { if (state === 'ok') onOpen(src); }} />
+          onClick={() => { if (state === 'ok') onOpen(); }} />
       ) : (
         <div className="t2-img-fallback">
           <span>Фото не загрузилось</span>
@@ -171,7 +172,7 @@ function LinkCard({ url }) {
   }, [url]);
   if (!data) return null;
   let host = url;
-  try { host = new URL(url).hostname.replace(/^www\./, ''); } catch (e) { }
+  try { host = new URL(url).hostname.replace(/^www\./, ''); } catch (e) {}
   if (!data.ok || !data.title) {
     return (
       <a className="t2-link" href={url} target="_blank" rel="noreferrer noopener">
@@ -239,6 +240,10 @@ export default function Home({ theme, setTheme }) {
   const [dragging, setDragging] = useState(false);
   const [uploading, setUploading] = useState(false);
 
+  const [deleteTarget, setDeleteTarget] = useState(null);
+  const [deleteWord, setDeleteWord] = useState('');
+  const [deleting, setDeleting] = useState(false);
+
   const [sound, setSound] = useState(DEFAULTS.sound);
   const [volume, setVolume] = useState(DEFAULTS.volume);
   const [textSize, setTextSize] = useState(DEFAULTS.textSize);
@@ -257,6 +262,7 @@ export default function Home({ theme, setTheme }) {
   const volRef = useRef(volume);
   const undoRef = useRef(null);
   const pendingRef = useRef(null);
+  const deletingRef = useRef(false);
 
   useEffect(() => {
     const apply = () => {
@@ -286,6 +292,7 @@ export default function Home({ theme, setTheme }) {
 
   useEffect(() => { roomRef.current = currentRoom; }, [currentRoom]);
   useEffect(() => { roomsRef.current = rooms; }, [rooms]);
+  useEffect(() => { deletingRef.current = deleting; }, [deleting]);
   useEffect(() => { soundRef.current = sound; localStorage.setItem('chat-sound', sound ? '1' : '0'); }, [sound]);
   useEffect(() => { volRef.current = volume; localStorage.setItem('chat-volume', String(volume)); }, [volume]);
   useEffect(() => {
@@ -319,7 +326,7 @@ export default function Home({ theme, setTheme }) {
       const d = await authGet('/api/rooms');
       setRooms(d.rooms || []);
       setOnline((d.online || []).map(Number));
-    } catch (e) { }
+    } catch (e) {}
   }, [user]);
 
   const markRead = useCallback(async (roomId, lastId) => {
@@ -331,7 +338,7 @@ export default function Home({ theme, setTheme }) {
         body: JSON.stringify({ roomId, lastMessageId: lastId }),
       });
       setRooms((prev) => prev.map((r) => (r.roomId === roomId ? { ...r, unreadCount: 0 } : r)));
-    } catch (e) { }
+    } catch (e) {}
   }, [user]);
 
   const loadMessages = useCallback(async (roomId) => {
@@ -359,7 +366,14 @@ export default function Home({ theme, setTheme }) {
     const socket = io({ path: '/socket.io', auth: { token: token(), client: 'web' } });
     socketRef.current = socket;
 
-    socket.on('connect', () => { setConnected(true); socket.emit('join', roomRef.current); });
+    socket.on('connect', () => {
+      setConnected(true);
+      socket.emit('join', roomRef.current);
+      if (Capacitor.isNativePlatform()) {
+        const t = token();
+        if (t) ChatService.start({ token: t }).catch(() => {});
+      }
+    });
     socket.on('disconnect', () => setConnected(false));
     socket.on('connect_error', (err) => { setConnected(false); console.error('socket connect_error:', err.message); });
     socket.on('presence', ({ online: ids }) => setOnline((ids || []).map(Number)));
@@ -394,9 +408,22 @@ export default function Home({ theme, setTheme }) {
     socket.on('messageEdited', ({ id, text: t, editedAt }) =>
       setMessages((prev) => prev.map((m) => (m.id === id ? { ...m, text: t, editedAt } : m))));
     socket.on('messageDeleted', ({ id }) =>
-      setMessages((prev) => prev.map((m) => (m.id === id ? { ...m, deleted: 1, text: '', imageUrl: null } : m))));
+      setMessages((prev) => prev.map((m) => (m.id === id ? { ...m, deleted: 1, text: '', imageUrl: null, imageFullUrl: null } : m))));
     socket.on('messageRestored', (msg) =>
       setMessages((prev) => prev.map((m) => (m.id === msg.id ? { ...msg } : m))));
+
+    socket.on('roomDeleted', ({ roomId, by }) => {
+      loadRooms();
+      if (roomRef.current === roomId) {
+        setCurrentRoom('general');
+        roomRef.current = 'general';
+        setMessages([]);
+        setDrawer(false);
+        socket.emit('join', 'general');
+        loadMessages('general');
+        if (!deletingRef.current) notify(`Комната #${roomId} удалена администратором${by ? ` (${by})` : ''}`, 'err');
+      }
+    });
 
     socket.on('userTyping', ({ roomId, username }) => {
       if (roomId !== roomRef.current) return;
@@ -428,6 +455,7 @@ export default function Home({ theme, setTheme }) {
     const onKey = (e) => {
       if (e.key !== 'Escape') return;
       if (lightbox) setLightbox(null);
+      else if (deleteTarget && !deleting) { setDeleteTarget(null); setDeleteWord(''); }
       else if (picker) setPicker(false);
       else if (roomModal) setRoomModal(false);
       else if (drawer) setDrawer(false);
@@ -436,7 +464,7 @@ export default function Home({ theme, setTheme }) {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [lightbox, picker, roomModal, drawer, editing, sideOpen]);
+  }, [lightbox, deleteTarget, deleting, picker, roomModal, drawer, editing, sideOpen]);
 
   const visibleRooms = useMemo(() => rooms.filter((r) => {
     if (filter === 'unread') return r.unreadCount > 0;
@@ -450,23 +478,34 @@ export default function Home({ theme, setTheme }) {
   const peerOnline = active && active.type === 'dm' ? online.includes(Number(active.peer?.id)) : false;
   const media = useMemo(() => messages.filter((m) => m.imageUrl && !m.deleted), [messages]);
   const totalUnread = rooms.reduce((s, r) => s + (r.unreadCount || 0), 0);
+  const isAdmin = String(user?.email || '').toLowerCase() === ADMIN_EMAIL;
+  const subtitle = typing.length
+    ? `${typing.join(', ')} печатает…`
+    : active?.type === 'dm' ? (peerOnline ? 'в сети' : 'не в сети') : 'Общая комната';
 
   useEffect(() => {
     if (!Capacitor.isNativePlatform()) return;
-    ChatService.setBadge({ count: totalUnread }).catch(() => { });
+    ChatService.setBadge({ count: totalUnread }).catch(() => {});
   }, [totalUnread]);
 
-  // Страховка: как только пользователь вошёл — передаём токен сервису и запускаем его
   useEffect(() => {
     if (!user || !Capacitor.isNativePlatform()) return;
     const t = token();
     if (!t) return;
-    ChatService.start({ token: t }).catch(() => { });
+    ChatService.start({ token: t }).catch(() => {});
   }, [user]);
 
-  const subtitle = typing.length
-    ? `${typing.join(', ')} печатает…`
-    : active?.type === 'dm' ? (peerOnline ? 'в сети' : 'не в сети') : 'Общая комната';
+  useEffect(() => {
+    if (!user || !Capacitor.isNativePlatform()) return;
+    const onVis = () => {
+      if (document.visibilityState !== 'visible') return;
+      const t = token();
+      if (t) ChatService.start({ token: t }).catch(() => {});
+      loadRooms();
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => document.removeEventListener('visibilitychange', onVis);
+  }, [user, loadRooms]);
 
   const toggleSide = () => {
     if (typeof window !== 'undefined' && window.innerWidth <= 900) setSideOpen((o) => !o);
@@ -475,6 +514,7 @@ export default function Home({ theme, setTheme }) {
 
   const openRoom = useCallback(async (roomId) => {
     setCurrentRoom(roomId);
+    roomRef.current = roomId;
     setTyping([]);
     setSideOpen(false);
     setQuery('');
@@ -518,6 +558,46 @@ export default function Home({ theme, setTheme }) {
     await loadRooms();
   };
 
+  const askDeleteRoom = () => {
+    if (!isAdmin || !active || active.type !== 'room') return;
+    setDeleteWord('');
+    setDeleteTarget({ roomId: active.roomId, messages: messages.length, media: media.length });
+  };
+
+  const closeDelete = () => {
+    if (deleting) return;
+    setDeleteTarget(null);
+    setDeleteWord('');
+  };
+
+  const deleteRoom = async () => {
+    if (!deleteTarget || deleting) return;
+    if (deleteWord.trim() !== deleteTarget.roomId) return;
+    setDeleting(true);
+    deletingRef.current = true;
+    try {
+      const r = await fetch('/api/rooms/delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token()}` },
+        body: JSON.stringify({ roomId: deleteTarget.roomId }),
+      });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.error || 'Не удалось удалить комнату');
+      const gone = deleteTarget.roomId;
+      setDeleteTarget(null);
+      setDeleteWord('');
+      setDrawer(false);
+      await loadRooms();
+      if (roomRef.current === gone) await openRoom('general');
+      notify(`Комната #${gone} удалена · сообщений: ${d.deletedMessages ?? 0}`);
+    } catch (e) {
+      notify((e && e.message) || 'Не удалось удалить комнату', 'err');
+    } finally {
+      setDeleting(false);
+      deletingRef.current = false;
+    }
+  };
+
   const pickImage = async (file) => {
     if (!file) return;
     if (file.type && !/^image\//i.test(file.type)) { notify('Можно отправлять только изображения', 'err'); return; }
@@ -555,6 +635,11 @@ export default function Home({ theme, setTheme }) {
     } catch (e) {
       const msg = String((e && e.message) || e || '');
       if (/cancel/i.test(msg)) return;
+      if (/not implemented|not available/i.test(msg)) {
+        notify('Камера заработает после обновления приложения. Пока открываю галерею.', 'err');
+        camRef.current?.click();
+        return;
+      }
       notify('Камера: ' + msg, 'err');
     }
   };
@@ -584,9 +669,7 @@ export default function Home({ theme, setTheme }) {
         try {
           const d2 = await uploadBlob(attach.original, (p) => setUploadPct(50 + Math.round(p / 2)));
           imageFullUrl = d2.url;
-        } catch (e) {
-          imageFullUrl = null;
-        }
+        } catch (e) { imageFullUrl = null; }
       }
       setUploading(false);
       setUploadPct(0);
@@ -621,7 +704,7 @@ export default function Home({ theme, setTheme }) {
   };
 
   const removeMessage = (m) => {
-    setMessages((p) => p.map((x) => (x.id === m.id ? { ...x, deleted: 1, text: '', imageUrl: null } : x)));
+    setMessages((p) => p.map((x) => (x.id === m.id ? { ...x, deleted: 1, text: '', imageUrl: null, imageFullUrl: null } : x)));
     socketRef.current?.emit('deleteMessage', { id: m.id });
     notify('Сообщение удалено', null, () => {
       socketRef.current?.emit('restoreMessage', { id: m.id });
@@ -640,7 +723,8 @@ export default function Home({ theme, setTheme }) {
   const exportChat = () => {
     const lines = messages.map((m) => {
       const stamp = new Date(m.createdAt).toLocaleString('ru-RU');
-      const body = m.deleted ? '[удалено]' : [m.text, m.imageUrl ? `${window.location.origin}${m.imageUrl}` : ''].filter(Boolean).join(' ');
+      const src = m.imageFullUrl || m.imageUrl;
+      const body = m.deleted ? '[удалено]' : [m.text, src ? `${window.location.origin}${src}` : ''].filter(Boolean).join(' ');
       return `[${stamp}] ${m.username}: ${body}`;
     });
     const head = `Chat T2020 — ${active?.type === 'dm' ? '' : '#'}${title}\nЭкспорт: ${new Date().toLocaleString('ru-RU')}\n\n`;
@@ -666,6 +750,8 @@ export default function Home({ theme, setTheme }) {
   };
 
   if (loading || !user) return <div className="t2-center"><div className="t2-spin" /></div>;
+
+  const deleteReady = !!deleteTarget && deleteWord.trim() === deleteTarget.roomId && !deleting;
 
   return (
     <div className="t2-app"
@@ -852,7 +938,11 @@ export default function Home({ theme, setTheme }) {
             {pending ? (
               <div className="t2-attach">
                 <img src={pending.preview} alt="Прикреплённое фото" />
-                <span>{pending.width}×{pending.height} · {kb(pending.size)}{uploading && uploadPct > 0 ? ` · ${uploadPct}%` : ' · готово'}</span>
+                <span>
+                  {pending.width}×{pending.height} · {kb(pending.size)}
+                  {pending.origSize ? ` · оригинал ${kb(pending.origSize)}` : ''}
+                  {uploading && uploadPct > 0 ? ` · ${uploadPct}%` : ' · готово'}
+                </span>
                 <button className="t2-btn ghost" onClick={clearPending} disabled={uploading}>Убрать</button>
               </div>
             ) : null}
@@ -898,6 +988,85 @@ export default function Home({ theme, setTheme }) {
               : <div className="t2-empty">Пока нет фото в этом чате.</div>}
             <div className="t2-section">Переписка</div>
             <button className="t2-btn ghost" onClick={exportChat}>⬇ Сохранить в файл</button>
+
+            {isAdmin && active?.type === 'room' ? (
+              <>
+                <div className="t2-section">Администрирование</div>
+                <button className="t2-btn ghost"
+                  style={{ color: 'var(--rose)', borderColor: 'rgba(251,113,133,.45)' }}
+                  onClick={askDeleteRoom}>
+                  🗑 Удалить комнату
+                </button>
+                <p className="t2-note">
+                  Удаление необратимо: стираются все сообщения комнаты, счётчики прочтений и участники.
+                  Кнопка видна только администратору {ADMIN_EMAIL}.
+                </p>
+              </>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+
+      {deleteTarget ? (
+        <div className="t2-modal" onClick={(e) => { if (e.target === e.currentTarget) closeDelete(); }}>
+          <div className="t2-card">
+            <header>
+              <h3 style={{ color: 'var(--rose)' }}>Удалить комнату</h3>
+              <button className="t2-iconbtn" onClick={closeDelete} disabled={deleting} title="Закрыть">✕</button>
+            </header>
+            <div className="t2-card-pad">
+              <div style={{
+                display: 'flex', gap: 12, alignItems: 'center', padding: 12, borderRadius: 15,
+                background: 'rgba(251,113,133,.10)', border: '1px solid rgba(251,113,133,.45)', marginBottom: 14,
+              }}>
+                <div style={{
+                  width: 44, height: 44, flex: '0 0 auto', borderRadius: 14, display: 'grid', placeItems: 'center',
+                  fontSize: 20, color: '#fff', background: 'linear-gradient(135deg,var(--rose),var(--magenta))',
+                  boxShadow: '0 8px 22px rgba(251,113,133,.35)',
+                }}>🗑</div>
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontWeight: 800, fontSize: 15.5, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                    #{deleteTarget.roomId}
+                  </div>
+                  <div style={{ fontSize: 12, color: 'var(--ink2)', marginTop: 2 }}>
+                    загружено {deleteTarget.messages} сообщений · {deleteTarget.media} фото
+                  </div>
+                </div>
+              </div>
+
+              <p className="t2-note" style={{ color: 'var(--rose)' }}>
+                Действие необратимо — восстановление невозможно. Комната исчезнет у всех участников сразу.
+              </p>
+              <p className="t2-note">Для подтверждения введите имя комнаты:</p>
+              <div className="t2-field">
+                <span>#</span>
+                <input
+                  autoFocus
+                  value={deleteWord}
+                  onChange={(e) => setDeleteWord(e.target.value)}
+                  onKeyDown={(e) => { if (e.key === 'Enter' && deleteReady) deleteRoom(); }}
+                  placeholder={deleteTarget.roomId}
+                  disabled={deleting}
+                  autoComplete="off"
+                  spellCheck={false}
+                />
+                {deleteReady ? <span style={{ color: 'var(--grass)' }}>✓</span> : null}
+              </div>
+            </div>
+            <footer>
+              <button className="t2-btn" onClick={closeDelete} disabled={deleting}>Отмена</button>
+              <button
+                className="t2-btn"
+                onClick={deleteRoom}
+                disabled={!deleteReady}
+                style={deleteReady ? {
+                  color: '#fff', borderColor: 'transparent',
+                  background: 'linear-gradient(135deg,var(--rose),var(--magenta))',
+                  boxShadow: '0 10px 26px rgba(251,113,133,.35)',
+                } : undefined}>
+                {deleting ? 'Удаляем…' : 'Удалить навсегда'}
+              </button>
+            </footer>
           </div>
         </div>
       ) : null}
