@@ -97,7 +97,7 @@ async function prepareImage(file) {
   }
 }
 
-function xhrUpload({ path, blob, headers, onProgress, timeout = 180000 }) {
+function xhrUpload({ path, blob, headers, onProgress, timeout = 600000 }) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', path);
@@ -634,7 +634,7 @@ export default function Home({ theme, setTheme }) {
   const pickAnyFile = async (file) => {
     if (!file) return;
     if (/^image\//i.test(file.type || '')) { await pickImage(file); return; }
-    if (file.size > 25 * 1024 * 1024) { notify('Файл больше 25 МБ', 'err'); return; }
+    if (file.size > 100 * 1024 * 1024) { notify('Файл больше 100 МБ', 'err'); return; }
     const p = { file, name: file.name || 'file.bin', size: file.size, mime: file.type || 'application/octet-stream' };
     fileAttachRef.current = p; setFileAttach(p);
     notify(`Файл готов: ${p.name} · ${kb(p.size)}`);
