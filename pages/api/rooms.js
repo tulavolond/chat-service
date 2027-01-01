@@ -3,10 +3,7 @@ import { verifyToken } from '../../lib/auth';
 import { userRooms, isDm, dmParts } from '../../lib/access';
 
 export default async function handler(req, res) {
-  if (req.method !== 'GET') {
-    res.setHeader('Allow', 'GET');
-    return res.status(405).json({ error: 'Method Not Allowed' });
-  }
+  if (req.method !== 'GET') { res.setHeader('Allow', 'GET'); return res.status(405).json({ error: 'Method Not Allowed' }); }
   const h = req.headers.authorization;
   if (!h || !h.startsWith('Bearer ')) return res.status(401).json({ error: 'Токен не предоставлен' });
   const decoded = verifyToken(h.substring(7));
@@ -18,8 +15,7 @@ export default async function handler(req, res) {
     const ph = ids.map(() => '?').join(',');
 
     const [stats] = await pool.query(
-      `SELECT room_id AS roomId, MAX(id) AS lastId FROM messages WHERE room_id IN (${ph}) GROUP BY room_id`,
-      ids
+      `SELECT room_id AS roomId, MAX(id) AS lastId FROM messages WHERE room_id IN (${ph}) GROUP BY room_id`, ids
     );
     const [unread] = await pool.query(
       `SELECT m.room_id AS roomId, COUNT(*) AS cnt
@@ -27,6 +23,9 @@ export default async function handler(req, res) {
        WHERE m.room_id IN (${ph}) AND m.id > COALESCE(rr.last_read_id,0) AND m.user_id <> ? AND m.deleted=0
        GROUP BY m.room_id`,
       [userId, ...ids, userId]
+    );
+    const [reads] = await pool.query(
+      `SELECT room_id AS roomId, user_id AS userId, last_read_id AS lastReadId FROM room_reads WHERE room_id IN (${ph})`, ids
     );
     const lastIds = stats.map((s) => s.lastId).filter(Boolean);
     let lasts = [];
@@ -37,8 +36,7 @@ export default async function handler(req, res) {
                 CASE WHEN deleted=1 THEN '' ELSE text END AS text,
                 CASE WHEN deleted=1 THEN NULL ELSE image_url END AS imageUrl,
                 deleted, created_at AS createdAt
-         FROM messages WHERE id IN (${ph2})`,
-        lastIds
+         FROM messages WHERE id IN (${ph2})`, lastIds
       );
     }
 
@@ -59,6 +57,7 @@ export default async function handler(req, res) {
       const dm = isDm(roomId);
       const peerId = dm ? dmParts(roomId).find((x) => x !== userId) : null;
       const peer = peerId ? peers.find((p) => Number(p.id) === peerId) : null;
+      const peerRead = dm ? reads.find((r) => r.roomId === roomId && Number(r.userId) === peerId) : null;
       let preview = '';
       if (last) {
         if (last.deleted) preview = 'Сообщение удалено';
@@ -70,6 +69,7 @@ export default async function handler(req, res) {
         type: dm ? 'dm' : 'room',
         title: dm ? (peer ? peer.username : 'Диалог') : roomId,
         peer: peer ? { id: Number(peer.id), username: peer.username } : null,
+        peerReadId: peerRead ? Number(peerRead.lastReadId) : 0,
         unreadCount: uMap.get(roomId) || 0,
         lastId: sMap.get(roomId) || 0,
         lastMessage: last ? { ...last, preview } : null,

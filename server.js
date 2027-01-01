@@ -13,8 +13,14 @@ const app = next({ dev });
 const handle = app.getRequestHandler();
 const JWT_SECRET = process.env.JWT_SECRET || 'your-super-secret-key-change-in-production';
 const UPLOAD_ROOT = path.join(process.cwd(), 'uploads');
+const ADMIN_EMAIL = 'admin@t2020.ru';
 
-const MIME = { '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp' };
+const MIME = {
+  '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp',
+  '.m4a': 'audio/mp4', '.mp3': 'audio/mpeg', '.ogg': 'audio/ogg', '.oga': 'audio/ogg',
+  '.wav': 'audio/wav', '.webm': 'audio/webm',
+};
+
 const isDm = (r) => /^dm-\d+-\d+$/.test(String(r || ''));
 const dmParts = (r) => {
   const m = /^dm-(\d+)-(\d+)$/.exec(String(r || ''));
@@ -37,8 +43,7 @@ async function serveUpload(req, res, urlPath) {
     const st = await fsp.stat(abs);
     if (!st.isFile()) throw new Error('not a file');
     const isFileArea = rel.startsWith('files/');
-    const ext = path.extname(abs).toLowerCase();
-    const type = isFileArea ? 'application/octet-stream' : (MIME[ext] || 'application/octet-stream');
+    const type = isFileArea ? 'application/octet-stream' : (MIME[path.extname(abs).toLowerCase()] || 'application/octet-stream');
     const etag = `W/"${st.size}-${Math.round(st.mtimeMs)}"`;
     if (req.headers['if-none-match'] === etag) { res.writeHead(304).end(); return; }
     const headers = {
@@ -47,10 +52,9 @@ async function serveUpload(req, res, urlPath) {
       'Cache-Control': 'public, max-age=31536000, immutable',
       ETag: etag,
       'X-Content-Type-Options': 'nosniff',
+      'Accept-Ranges': 'bytes',
     };
-    if (isFileArea) {
-      headers['Content-Disposition'] = `attachment; filename="${path.basename(abs).replace(/"/g, '')}"`;
-    }
+    if (isFileArea) headers['Content-Disposition'] = `attachment; filename="${path.basename(abs).replace(/"/g, '')}"`;
     res.writeHead(200, headers);
     if (req.method === 'HEAD') { res.end(); return; }
     const stream = fs.createReadStream(abs);
@@ -70,34 +74,25 @@ async function ensureSchema(pool) {
     );
     return r[0].n > 0;
   };
-    if (!(await has('messages', 'image_full_url'))) {
-    await pool.query('ALTER TABLE messages ADD COLUMN image_full_url VARCHAR(255) DEFAULT NULL');
-    console.log('schema: + messages.image_full_url');
-  }
-
-  for (const [col, ddl] of [
+  const cols = [
+    ['image_url', 'image_url VARCHAR(255) DEFAULT NULL'],
+    ['deleted', 'deleted TINYINT(1) NOT NULL DEFAULT 0'],
+    ['edited_at', 'edited_at DATETIME DEFAULT NULL'],
+    ['image_full_url', 'image_full_url VARCHAR(255) DEFAULT NULL'],
     ['file_url', 'file_url VARCHAR(255) DEFAULT NULL'],
     ['file_name', 'file_name VARCHAR(255) DEFAULT NULL'],
     ['file_size', 'file_size BIGINT UNSIGNED DEFAULT NULL'],
     ['file_mime', 'file_mime VARCHAR(120) DEFAULT NULL'],
-  ]) {
+    ['audio_url', 'audio_url VARCHAR(255) DEFAULT NULL'],
+    ['audio_duration', 'audio_duration INT UNSIGNED DEFAULT NULL'],
+    ['pinned', 'pinned TINYINT(1) NOT NULL DEFAULT 0'],
+    ['pinned_at', 'pinned_at DATETIME DEFAULT NULL'],
+  ];
+  for (const [col, ddl] of cols) {
     if (!(await has('messages', col))) {
       await pool.query(`ALTER TABLE messages ADD COLUMN ${ddl}`);
       console.log('schema: + messages.' + col);
     }
-  }  
-
-  if (!(await has('messages', 'image_url'))) {
-    await pool.query('ALTER TABLE messages ADD COLUMN image_url VARCHAR(255) DEFAULT NULL');
-    console.log('schema: + messages.image_url');
-  }
-  if (!(await has('messages', 'deleted'))) {
-    await pool.query('ALTER TABLE messages ADD COLUMN deleted TINYINT(1) NOT NULL DEFAULT 0');
-    console.log('schema: + messages.deleted');
-  }
-  if (!(await has('messages', 'edited_at'))) {
-    await pool.query('ALTER TABLE messages ADD COLUMN edited_at DATETIME DEFAULT NULL');
-    console.log('schema: + messages.edited_at');
   }
   await pool.query(`CREATE TABLE IF NOT EXISTS room_members (
     room_id VARCHAR(64) NOT NULL,
@@ -117,7 +112,7 @@ async function ensureSchema(pool) {
     ok TINYINT(1) NOT NULL DEFAULT 1,
     fetched_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
   ) ENGINE=InnoDB`);
-  await fsp.mkdir(UPLOAD_ROOT, { recursive: true });
+  for (const d of ['uploads', 'uploads/files', 'uploads/voice']) await fsp.mkdir(path.join(process.cwd(), d), { recursive: true });
   console.log(`uploads: ${UPLOAD_ROOT}`);
 }
 
@@ -149,6 +144,12 @@ app.prepare().then(async () => {
     return [...new Set(['general', ...pub.map((r) => r.roomId), ...dm.map((r) => r.roomId)])];
   };
 
+  const MSG_COLS = `id, room_id AS roomId, user_id AS userId, username, text,
+    image_url AS imageUrl, image_full_url AS imageFullUrl,
+    file_url AS fileUrl, file_name AS fileName, file_size AS fileSize, file_mime AS fileMime,
+    audio_url AS audioUrl, audio_duration AS audioDuration,
+    pinned, pinned_at AS pinnedAt, deleted, edited_at AS editedAt, created_at AS createdAt`;
+
   const server = createServer((req, res) => {
     const urlPath = String(req.url || '').split('?')[0];
     if (urlPath.startsWith('/uploads/')) { serveUpload(req, res, urlPath); return; }
@@ -156,7 +157,6 @@ app.prepare().then(async () => {
   });
 
   const io = new Server(server, { path: '/socket.io', cors: { origin: '*' }, maxHttpBufferSize: 1e6 });
-
   global.__io = io;
   const online = new Map();
   global.__onlineUsers = online;
@@ -170,9 +170,7 @@ app.prepare().then(async () => {
       socket.data.user = { id: Number(d.userId), username: d.username, email: d.email };
       socket.data.isWeb = socket.handshake.auth.client === 'web';
       nxt();
-    } catch (e) {
-      nxt(new Error('Invalid token'));
-    }
+    } catch (e) { nxt(new Error('Invalid token')); }
   });
 
   io.on('connection', async (socket) => {
@@ -182,7 +180,7 @@ app.prepare().then(async () => {
     try {
       const rooms = await userRooms(user.id);
       rooms.forEach((r) => socket.join(r));
-      socket.join('user:' + user.id); // личная комната для адресных пушей
+      socket.join('user:' + user.id);
       socket.emit('roomsReady', { rooms });
     } catch (e) { console.error('auto-join error:', e); }
 
@@ -192,12 +190,8 @@ app.prepare().then(async () => {
     }
 
     socket.on('join', async (roomId) => {
-      if (await canAccess(user.id, roomId)) {
-        socket.join(roomId);
-        socket.emit('joined', { roomId });
-      } else {
-        socket.emit('error', { message: 'Нет доступа к комнате' });
-      }
+      if (await canAccess(user.id, roomId)) { socket.join(roomId); socket.emit('joined', { roomId }); }
+      else socket.emit('error', { message: 'Нет доступа к комнате' });
     });
 
     socket.on('joinAllRooms', async (roomIds) => {
@@ -214,12 +208,27 @@ app.prepare().then(async () => {
       if (await canAccess(user.id, roomId)) socket.to(roomId).emit('userStopTyping', { roomId, username: user.username });
     });
 
+    socket.on('readRoom', async ({ roomId, lastMessageId } = {}) => {
+      const id = Number(lastMessageId);
+      if (!id || !(await canAccess(user.id, roomId))) return;
+      try {
+        await pool.execute(
+          `INSERT INTO room_reads (user_id, room_id, last_read_id) VALUES (?,?,?)
+           ON DUPLICATE KEY UPDATE last_read_id = GREATEST(last_read_id, ?)`,
+          [user.id, roomId, id, id]
+        );
+        const [r] = await pool.execute('SELECT last_read_id AS v FROM room_reads WHERE user_id=? AND room_id=?', [user.id, roomId]);
+        io.to(roomId).emit('readReceipt', { roomId, userId: user.id, lastReadId: Number(r[0]?.v || id) });
+      } catch (e) { console.error('readRoom error:', e); }
+    });
+
     socket.on('sendMessage', async (payload) => {
       try {
-        const { roomId, text, imageUrl, imageFullUrl, fileUrl, fileName, fileSize, fileMime, clientId } = payload || {};
+        const { roomId, text, imageUrl, imageFullUrl, fileUrl, fileName, fileSize, fileMime, audioUrl, audioDuration, clientId } = payload || {};
         const clean = String(text || '').slice(0, 4000).trim();
         const IMG_RE = /^\/uploads\/\d{4}-\d{2}\/[a-f0-9]{32}\.(jpg|png|webp)$/;
         const FILE_RE = /^\/uploads\/files\/\d{4}-\d{2}\/[a-f0-9]{32}\.[a-z0-9]{1,8}$/;
+        const AUD_RE = /^\/uploads\/voice\/\d{4}-\d{2}\/[a-f0-9]{32}\.(m4a|webm|ogg|mp3|wav)$/;
         let img = imageUrl ? String(imageUrl).slice(0, 255) : null;
         if (img && !IMG_RE.test(img)) img = null;
         let full = imageFullUrl ? String(imageFullUrl).slice(0, 255) : null;
@@ -229,25 +238,30 @@ app.prepare().then(async () => {
         const fName = fUrl ? String(fileName || 'file.bin').slice(0, 180) : null;
         const fSize = fUrl ? Math.max(0, Math.min(Number(fileSize) || 0, 25 * 1024 * 1024)) : null;
         const fMime = fUrl ? String(fileMime || 'application/octet-stream').slice(0, 120) : null;
+        let aUrl = audioUrl ? String(audioUrl).slice(0, 255) : null;
+        if (aUrl && !AUD_RE.test(aUrl)) aUrl = null;
+        const aDur = aUrl ? Math.max(1, Math.min(Number(audioDuration) || 1, 600)) : null;
 
         if (!(await canAccess(user.id, roomId))) return socket.emit('error', { message: 'Нет доступа к комнате' });
-        if (!clean && !img && !fUrl) return socket.emit('error', { message: 'Пустое сообщение' });
+        if (!clean && !img && !fUrl && !aUrl) return socket.emit('error', { message: 'Пустое сообщение' });
 
-        const stored = clean || (img ? '📷 Фото' : `📎 ${fName}`);
+        const stored = clean || (img ? '📷 Фото' : aUrl ? '🎤 Голосовое сообщение' : `📎 ${fName}`);
         const [r] = await pool.execute(
-          'INSERT INTO messages (room_id, user_id, username, text, image_url, image_full_url, file_url, file_name, file_size, file_mime) VALUES (?,?,?,?,?,?,?,?,?,?)',
-          [roomId, user.id, user.username, stored, img, full, fUrl, fName, fSize, fMime]
+          `INSERT INTO messages (room_id, user_id, username, text, image_url, image_full_url,
+            file_url, file_name, file_size, file_mime, audio_url, audio_duration)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+          [roomId, user.id, user.username, stored, img, full, fUrl, fName, fSize, fMime, aUrl, aDur]
         );
         const createdAt = new Date().toISOString();
         io.to(roomId).emit('message', {
           id: r.insertId, roomId, userId: user.id, username: user.username,
           text: stored, imageUrl: img, imageFullUrl: full,
           fileUrl: fUrl, fileName: fName, fileSize: fSize, fileMime: fMime,
-          deleted: 0, editedAt: null, createdAt, clientId: clientId || null,
+          audioUrl: aUrl, audioDuration: aDur,
+          pinned: 0, pinnedAt: null, deleted: 0, editedAt: null, createdAt, clientId: clientId || null,
         });
         const notifyPayload = {
-          messageId: r.insertId, roomId,
-          type: isDm(roomId) ? 'dm' : 'room',
+          messageId: r.insertId, roomId, type: isDm(roomId) ? 'dm' : 'room',
           fromId: user.id, from: user.username, text: stored, createdAt,
         };
         if (isDm(roomId)) {
@@ -278,21 +292,35 @@ app.prepare().then(async () => {
       try {
         const [rows] = await pool.execute('SELECT room_id, user_id FROM messages WHERE id=?', [id]);
         if (!rows.length || Number(rows[0].user_id) !== user.id) return;
-        await pool.execute('UPDATE messages SET deleted=1 WHERE id=?', [id]);
+        await pool.execute('UPDATE messages SET deleted=1, pinned=0, pinned_at=NULL WHERE id=?', [id]);
         io.to(rows[0].room_id).emit('messageDeleted', { id, roomId: rows[0].room_id });
       } catch (e) { console.error('deleteMessage error:', e); }
     });
 
     socket.on('restoreMessage', async ({ id } = {}) => {
       try {
-        const [rows] = await pool.execute(
-          'SELECT id, room_id AS roomId, user_id AS userId, username, text, image_url AS imageUrl, image_full_url AS imageFullUrl, created_at AS createdAt, edited_at AS editedAt FROM messages WHERE id=?',
-          [id]
-        );
+        const [rows] = await pool.execute(`SELECT ${MSG_COLS} FROM messages WHERE id=?`, [id]);
         if (!rows.length || Number(rows[0].userId) !== user.id) return;
         await pool.execute('UPDATE messages SET deleted=0 WHERE id=?', [id]);
         io.to(rows[0].roomId).emit('messageRestored', { ...rows[0], deleted: 0 });
       } catch (e) { console.error('restoreMessage error:', e); }
+    });
+
+    socket.on('pinMessage', async ({ id, pinned } = {}) => {
+      try {
+        const [rows] = await pool.execute('SELECT room_id, deleted FROM messages WHERE id=?', [id]);
+        if (!rows.length || rows[0].deleted) return;
+        const roomId = rows[0].room_id;
+        if (!(await canAccess(user.id, roomId))) return;
+        const allowed = isDm(roomId) || String(user.email || '').toLowerCase() === ADMIN_EMAIL;
+        if (!allowed) return socket.emit('error', { message: 'Закреплять в комнатах может только администратор' });
+        const on = pinned ? 1 : 0;
+        await pool.execute('UPDATE messages SET pinned=?, pinned_at=? WHERE id=?', [on, on ? new Date() : null, id]);
+        const [full] = await pool.execute(`SELECT ${MSG_COLS} FROM messages WHERE id=?`, [id]);
+        io.to(roomId).emit('messagePinned', {
+          id: Number(id), roomId, pinned: on, pinnedBy: user.username, message: full[0] || null,
+        });
+      } catch (e) { console.error('pinMessage error:', e); }
     });
 
     socket.on('disconnect', () => {

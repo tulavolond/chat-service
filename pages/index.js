@@ -3,15 +3,17 @@ import { useRouter } from 'next/router';
 import Head from 'next/head';
 import { io } from 'socket.io-client';
 import { Capacitor } from '@capacitor/core';
+import { ChatService } from '../lib/chat-service';
 import { useAuth } from '../lib/auth-context';
 import AppMenu from '../components/AppMenu';
 import ImageViewer from '../components/ImageViewer';
 import UpdatePrompt from '../components/UpdatePrompt';
-import { ChatService } from '../lib/chat-service';
 import FileCard from '../components/FileCard';
+import VoicePlayer from '../components/VoicePlayer';
+import VoiceRecorder from '../components/VoiceRecorder';
+import PinnedBar from '../components/PinnedBar';
 
 const ADMIN_EMAIL = 'admin@t2020.ru';
-
 const URL_RE = /(https?:\/\/[^\s<>"']+)/i;
 const previewCache = new Map();
 let audioCtx = null;
@@ -40,14 +42,11 @@ function blip(kind, volume) {
   } catch (e) {}
 }
 
-const hue = (s) => {
-  let h = 0;
-  for (let i = 0; i < String(s).length; i++) h = (h * 31 + String(s).charCodeAt(i)) % 360;
-  return h;
-};
+const hue = (s) => { let h = 0; for (let i = 0; i < String(s).length; i++) h = (h * 31 + String(s).charCodeAt(i)) % 360; return h; };
 const initials = (s) => String(s || '?').replace(/^#/, '').slice(0, 2).toUpperCase();
 const timeOf = (d) => new Date(d).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
 const dayOf = (d) => new Date(d).toLocaleDateString('ru-RU', { day: 'numeric', month: 'long' });
+const durOf = (s) => `${Math.floor((Number(s) || 0) / 60)}:${String(Math.floor((Number(s) || 0) % 60)).padStart(2, '0')}`;
 const kb = (n) => (n > 1024 * 1024 ? `${(n / 1048576).toFixed(1)} МБ` : `${Math.max(1, Math.round(n / 1024))} КБ`);
 const token = () => (typeof window === 'undefined' ? '' : localStorage.getItem('token') || '');
 const authGet = (url) => fetch(url, { headers: { Authorization: `Bearer ${token()}` } })
@@ -56,9 +55,7 @@ const readNum = (k, d) => { const v = Number(localStorage.getItem(k)); return Nu
 const readBool = (k, d) => { const v = localStorage.getItem(k); return v === null ? d : v === '1'; };
 
 async function prepareImage(file) {
-  let bitmap = null;
-  let objUrl = null;
-  let img = null;
+  let bitmap = null, objUrl = null, img = null;
   try {
     if (typeof createImageBitmap === 'function') {
       try { bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' }); }
@@ -77,12 +74,7 @@ async function prepareImage(file) {
     const sh = bitmap ? bitmap.height : img.naturalHeight;
     if (!sw || !sh) throw new Error('Изображение пустое или повреждено');
     const src = bitmap || img;
-
-    let max = 1600;
-    let q = 0.82;
-    let blob = null;
-    let w = sw;
-    let h = sh;
+    let max = 1600, q = 0.82, blob = null, w = sw, h = sh;
     for (let i = 0; i < 8; i++) {
       const scale = Math.min(1, max / Math.max(sw, sh));
       w = Math.max(1, Math.round(sw * scale));
@@ -96,8 +88,7 @@ async function prepareImage(file) {
       blob = await new Promise((res) => c.toBlob(res, 'image/jpeg', q));
       if (!blob) throw new Error('Не удалось обработать изображение');
       if (blob.size <= TARGET_BYTES || max <= 640) break;
-      if (q > 0.56) q = Math.max(0.5, q - 0.12);
-      else max = Math.round(max * 0.8);
+      if (q > 0.56) q = Math.max(0.5, q - 0.12); else max = Math.round(max * 0.8);
     }
     return { blob, width: w, height: h };
   } finally {
@@ -106,24 +97,25 @@ async function prepareImage(file) {
   }
 }
 
-function uploadBlob(blob, onProgress) {
+function xhrUpload({ path, blob, headers, onProgress, timeout = 180000 }) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    xhr.open('POST', '/api/upload');
-    xhr.setRequestHeader('Content-Type', blob.type || 'image/jpeg');
+    xhr.open('POST', path);
+    xhr.setRequestHeader('Content-Type', blob.type || 'application/octet-stream');
     xhr.setRequestHeader('Authorization', `Bearer ${token()}`);
-    xhr.timeout = 120000;
+    Object.entries(headers || {}).forEach(([k, v]) => xhr.setRequestHeader(k, v));
+    xhr.timeout = timeout;
     xhr.upload.onprogress = (e) => { if (e.lengthComputable) onProgress(Math.round((e.loaded / e.total) * 100)); };
     xhr.onload = () => {
       let d = {};
       try { d = JSON.parse(xhr.responseText || '{}'); } catch (e) {}
       if (xhr.status >= 200 && xhr.status < 300 && d.url) return resolve(d);
-      if (xhr.status === 413) return reject(new Error('Сервер отклонил фото как слишком большое'));
-      if (xhr.status === 401) return reject(new Error('Сессия истекла — войдите заново и повторите отправку'));
+      if (xhr.status === 413) return reject(new Error('Сервер отклонил файл как слишком большой'));
+      if (xhr.status === 401) return reject(new Error('Сессия истекла — войдите заново'));
       reject(new Error(d.error || `Ошибка загрузки (${xhr.status})`));
     };
-    xhr.onerror = () => reject(new Error('Сеть оборвалась при загрузке фото'));
-    xhr.ontimeout = () => reject(new Error('Загрузка фото заняла слишком много времени'));
+    xhr.onerror = () => reject(new Error('Сеть оборвалась при загрузке'));
+    xhr.ontimeout = () => reject(new Error('Загрузка заняла слишком много времени'));
     xhr.send(blob);
   });
 }
@@ -216,9 +208,13 @@ export default function Home({ theme, setTheme }) {
   const [online, setOnline] = useState([]);
   const [currentRoom, setCurrentRoom] = useState('general');
   const [messages, setMessages] = useState([]);
+  const [pinned, setPinned] = useState([]);
+  const [reads, setReads] = useState({});
   const [text, setText] = useState('');
   const [pending, setPending] = useState(null);
   const [fileAttach, setFileAttach] = useState(null);
+  const [voiceAttach, setVoiceAttach] = useState(null);
+  const [recording, setRecording] = useState(false);
   const [uploadPct, setUploadPct] = useState(0);
   const [connected, setConnected] = useState(false);
   const [loadingMsgs, setLoadingMsgs] = useState(false);
@@ -241,7 +237,6 @@ export default function Home({ theme, setTheme }) {
   const [highlight, setHighlight] = useState(null);
   const [dragging, setDragging] = useState(false);
   const [uploading, setUploading] = useState(false);
-
   const [deleteTarget, setDeleteTarget] = useState(null);
   const [deleteWord, setDeleteWord] = useState('');
   const [deleting, setDeleting] = useState(false);
@@ -256,7 +251,7 @@ export default function Home({ theme, setTheme }) {
   const endRef = useRef(null);
   const fileRef = useRef(null);
   const camRef = useRef(null);
-  const anyRef = useRef(null);  
+  const anyRef = useRef(null);
   const taRef = useRef(null);
   const typingTimer = useRef(null);
   const roomRef = useRef(currentRoom);
@@ -265,8 +260,10 @@ export default function Home({ theme, setTheme }) {
   const volRef = useRef(volume);
   const undoRef = useRef(null);
   const pendingRef = useRef(null);
-  const fileAttachRef = useRef(null);  
+  const fileAttachRef = useRef(null);
+  const voiceAttachRef = useRef(null);
   const deletingRef = useRef(false);
+  const msgsRef = useRef([]);
 
   useEffect(() => {
     const apply = () => {
@@ -296,6 +293,7 @@ export default function Home({ theme, setTheme }) {
 
   useEffect(() => { roomRef.current = currentRoom; }, [currentRoom]);
   useEffect(() => { roomsRef.current = rooms; }, [rooms]);
+  useEffect(() => { msgsRef.current = messages; }, [messages]);
   useEffect(() => { deletingRef.current = deleting; }, [deleting]);
   useEffect(() => { soundRef.current = sound; localStorage.setItem('chat-sound', sound ? '1' : '0'); }, [sound]);
   useEffect(() => { volRef.current = volume; localStorage.setItem('chat-volume', String(volume)); }, [volume]);
@@ -319,10 +317,10 @@ export default function Home({ theme, setTheme }) {
 
   const clearPending = useCallback(() => {
     if (pendingRef.current?.preview) URL.revokeObjectURL(pendingRef.current.preview);
-    pendingRef.current = null;
-    setPending(null);
-    fileAttachRef.current = null;
-    setFileAttach(null);
+    pendingRef.current = null; setPending(null);
+    fileAttachRef.current = null; setFileAttach(null);
+    if (voiceAttachRef.current?.preview) URL.revokeObjectURL(voiceAttachRef.current.preview);
+    voiceAttachRef.current = null; setVoiceAttach(null);
     setUploadPct(0);
   }, []);
 
@@ -332,6 +330,13 @@ export default function Home({ theme, setTheme }) {
       const d = await authGet('/api/rooms');
       setRooms(d.rooms || []);
       setOnline((d.online || []).map(Number));
+      setReads((prev) => {
+        const next = { ...prev };
+        (d.rooms || []).forEach((r) => {
+          if (r.type === 'dm') next[r.roomId] = Math.max(Number(next[r.roomId]) || 0, Number(r.peerReadId) || 0);
+        });
+        return next;
+      });
     } catch (e) {}
   }, [user]);
 
@@ -353,9 +358,10 @@ export default function Home({ theme, setTheme }) {
       const d = await authGet(`/api/messages?roomId=${encodeURIComponent(roomId)}&limit=60`);
       const list = d.messages || [];
       setMessages(list);
+      setPinned(d.pinned || []);
       if (list.length) markRead(roomId, list[list.length - 1].id);
     } catch (e) {
-      setMessages([]);
+      setMessages([]); setPinned([]);
       notify('Не удалось загрузить сообщения', 'err');
     } finally { setLoadingMsgs(false); }
   }, [markRead, notify]);
@@ -375,10 +381,7 @@ export default function Home({ theme, setTheme }) {
     socket.on('connect', () => {
       setConnected(true);
       socket.emit('join', roomRef.current);
-      if (Capacitor.isNativePlatform()) {
-        const t = token();
-        if (t) ChatService.start({ token: t }).catch(() => {});
-      }
+      if (Capacitor.isNativePlatform()) { const t = token(); if (t) ChatService.start({ token: t }).catch(() => {}); }
     });
     socket.on('disconnect', () => setConnected(false));
     socket.on('connect_error', (err) => { setConnected(false); console.error('socket connect_error:', err.message); });
@@ -386,13 +389,17 @@ export default function Home({ theme, setTheme }) {
     socket.on('roomsReady', () => loadRooms());
     socket.on('error', (e) => notify((e && e.message) || 'Ошибка сокета', 'err'));
 
+    socket.on('readReceipt', ({ roomId, userId, lastReadId }) => {
+      if (Number(userId) === Number(user.id)) return;
+      setReads((prev) => ({ ...prev, [roomId]: Math.max(Number(prev[roomId]) || 0, Number(lastReadId) || 0) }));
+    });
+
     socket.on('message', (msg) => {
       if (!roomsRef.current.some((r) => r.roomId === msg.roomId)) loadRooms();
       setRooms((prev) => prev.map((r) => r.roomId === msg.roomId ? {
         ...r, lastId: msg.id,
         lastMessage: { ...msg, preview: msg.text || (msg.imageUrl ? '📷 Фото' : '') },
-        unreadCount: msg.roomId === roomRef.current || Number(msg.userId) === Number(user.id)
-          ? 0 : (r.unreadCount || 0) + 1,
+        unreadCount: msg.roomId === roomRef.current || Number(msg.userId) === Number(user.id) ? 0 : (r.unreadCount || 0) + 1,
       } : r).sort((a, b) => b.lastId - a.lastId));
 
       if (msg.roomId !== roomRef.current) {
@@ -413,18 +420,32 @@ export default function Home({ theme, setTheme }) {
 
     socket.on('messageEdited', ({ id, text: t, editedAt }) =>
       setMessages((prev) => prev.map((m) => (m.id === id ? { ...m, text: t, editedAt } : m))));
-    socket.on('messageDeleted', ({ id }) =>
-      setMessages((prev) => prev.map((m) => (m.id === id ? { ...m, deleted: 1, text: '', imageUrl: null, imageFullUrl: null, fileUrl: null, fileName: null, fileSize: null, fileMime: null } : m))));
+    socket.on('messageDeleted', ({ id }) => {
+      setMessages((prev) => prev.map((m) => (m.id === id ? {
+        ...m, deleted: 1, text: '', imageUrl: null, imageFullUrl: null,
+        fileUrl: null, fileName: null, fileSize: null, fileMime: null,
+        audioUrl: null, audioDuration: null, pinned: 0,
+      } : m)));
+      setPinned((prev) => prev.filter((p) => p.id !== id));
+    });
     socket.on('messageRestored', (msg) =>
       setMessages((prev) => prev.map((m) => (m.id === msg.id ? { ...msg } : m))));
+
+    socket.on('messagePinned', ({ id, roomId, pinned: on, message }) => {
+      setMessages((prev) => prev.map((m) => (m.id === id ? { ...m, pinned: on ? 1 : 0 } : m)));
+      if (roomId !== roomRef.current) return;
+      setPinned((prev) => {
+        const rest = prev.filter((p) => p.id !== id);
+        return on && message ? [message, ...rest].slice(0, 5) : rest;
+      });
+    });
 
     socket.on('roomDeleted', ({ roomId, by }) => {
       loadRooms();
       if (roomRef.current === roomId) {
         setCurrentRoom('general');
         roomRef.current = 'general';
-        setMessages([]);
-        setDrawer(false);
+        setMessages([]); setPinned([]); setDrawer(false);
         socket.emit('join', 'general');
         loadMessages('general');
         if (!deletingRef.current) notify(`Комната #${roomId} удалена администратором${by ? ` (${by})` : ''}`, 'err');
@@ -481,13 +502,17 @@ export default function Home({ theme, setTheme }) {
 
   const active = rooms.find((r) => r.roomId === currentRoom);
   const title = active ? active.title : currentRoom;
-  const peerOnline = active && active.type === 'dm' ? online.includes(Number(active.peer?.id)) : false;
+  const isDmRoom = active?.type === 'dm';
+  const peerOnline = isDmRoom ? online.includes(Number(active.peer?.id)) : false;
+  const peerReadId = Number(reads[currentRoom] ?? active?.peerReadId ?? 0);
   const media = useMemo(() => messages.filter((m) => m.imageUrl && !m.deleted), [messages]);
+  const files = useMemo(() => messages.filter((m) => m.fileUrl && !m.deleted), [messages]);
+  const voices = useMemo(() => messages.filter((m) => m.audioUrl && !m.deleted), [messages]);
   const totalUnread = rooms.reduce((s, r) => s + (r.unreadCount || 0), 0);
   const isAdmin = String(user?.email || '').toLowerCase() === ADMIN_EMAIL;
-  const subtitle = typing.length
-    ? `${typing.join(', ')} печатает…`
-    : active?.type === 'dm' ? (peerOnline ? 'в сети' : 'не в сети') : 'Общая комната';
+  const canPin = isDmRoom || isAdmin;
+  const subtitle = typing.length ? `${typing.join(', ')} печатает…`
+    : isDmRoom ? (peerOnline ? 'в сети' : 'не в сети') : 'Общая комната';
 
   useEffect(() => {
     if (!Capacitor.isNativePlatform()) return;
@@ -497,21 +522,21 @@ export default function Home({ theme, setTheme }) {
   useEffect(() => {
     if (!user || !Capacitor.isNativePlatform()) return;
     const t = token();
-    if (!t) return;
-    ChatService.start({ token: t }).catch(() => {});
+    if (t) ChatService.start({ token: t }).catch(() => {});
   }, [user]);
 
   useEffect(() => {
-    if (!user || !Capacitor.isNativePlatform()) return;
+    if (!user) return;
     const onVis = () => {
       if (document.visibilityState !== 'visible') return;
-      const t = token();
-      if (t) ChatService.start({ token: t }).catch(() => {});
+      if (Capacitor.isNativePlatform()) { const t = token(); if (t) ChatService.start({ token: t }).catch(() => {}); }
       loadRooms();
+      const list = msgsRef.current;
+      if (list.length) markRead(roomRef.current, list[list.length - 1].id);
     };
     document.addEventListener('visibilitychange', onVis);
     return () => document.removeEventListener('visibilitychange', onVis);
-  }, [user, loadRooms]);
+  }, [user, loadRooms, markRead]);
 
   const toggleSide = () => {
     if (typeof window !== 'undefined' && window.innerWidth <= 900) setSideOpen((o) => !o);
@@ -521,24 +546,22 @@ export default function Home({ theme, setTheme }) {
   const openRoom = useCallback(async (roomId) => {
     setCurrentRoom(roomId);
     roomRef.current = roomId;
-    setTyping([]);
-    setSideOpen(false);
-    setQuery('');
-    setResults(null);
-    setMessages([]);
+    setTyping([]); setSideOpen(false); setQuery(''); setResults(null);
+    setMessages([]); setPinned([]);
     socketRef.current?.emit('join', roomId);
     await loadMessages(roomId);
   }, [loadMessages]);
 
   const jumpTo = useCallback(async (roomId, id) => {
-    await openRoom(roomId);
+    if (roomId !== roomRef.current) await openRoom(roomId);
     setHighlight(id);
     setTimeout(() => {
       const el = document.getElementById(`msg-${id}`);
       if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    }, 220);
+      else notify('Сообщение выше загруженной истории', 'err');
+    }, 240);
     setTimeout(() => setHighlight(null), 2200);
-  }, [openRoom]);
+  }, [openRoom, notify]);
 
   const startDm = async (peerId) => {
     try {
@@ -570,17 +593,11 @@ export default function Home({ theme, setTheme }) {
     setDeleteTarget({ roomId: active.roomId, messages: messages.length, media: media.length });
   };
 
-  const closeDelete = () => {
-    if (deleting) return;
-    setDeleteTarget(null);
-    setDeleteWord('');
-  };
+  const closeDelete = () => { if (!deleting) { setDeleteTarget(null); setDeleteWord(''); } };
 
   const deleteRoom = async () => {
-    if (!deleteTarget || deleting) return;
-    if (deleteWord.trim() !== deleteTarget.roomId) return;
-    setDeleting(true);
-    deletingRef.current = true;
+    if (!deleteTarget || deleting || deleteWord.trim() !== deleteTarget.roomId) return;
+    setDeleting(true); deletingRef.current = true;
     try {
       const r = await fetch('/api/rooms/delete', {
         method: 'POST',
@@ -590,42 +607,28 @@ export default function Home({ theme, setTheme }) {
       const d = await r.json();
       if (!r.ok) throw new Error(d.error || 'Не удалось удалить комнату');
       const gone = deleteTarget.roomId;
-      setDeleteTarget(null);
-      setDeleteWord('');
-      setDrawer(false);
+      setDeleteTarget(null); setDeleteWord(''); setDrawer(false);
       await loadRooms();
       if (roomRef.current === gone) await openRoom('general');
       notify(`Комната #${gone} удалена · сообщений: ${d.deletedMessages ?? 0}`);
     } catch (e) {
       notify((e && e.message) || 'Не удалось удалить комнату', 'err');
-    } finally {
-      setDeleting(false);
-      deletingRef.current = false;
-    }
+    } finally { setDeleting(false); deletingRef.current = false; }
   };
 
   const pickImage = async (file) => {
     if (!file) return;
     if (file.type && !/^image\//i.test(file.type)) { notify('Можно отправлять только изображения', 'err'); return; }
-    setUploading(true);
-    setUploadPct(0);
+    setUploading(true); setUploadPct(0);
     try {
       const { blob, width, height } = await prepareImage(file);
       if (pendingRef.current?.preview) URL.revokeObjectURL(pendingRef.current.preview);
       const original = file.size <= 20 * 1024 * 1024 ? file : null;
-      const p = {
-        blob, original, preview: URL.createObjectURL(blob),
-        name: file.name || 'photo.jpg', size: blob.size,
-        origSize: original ? original.size : 0, width, height,
-      };
-      pendingRef.current = p;
-      setPending(p);
+      const p = { blob, original, preview: URL.createObjectURL(blob), name: file.name || 'photo.jpg', size: blob.size, origSize: original ? original.size : 0, width, height };
+      pendingRef.current = p; setPending(p);
       notify(original ? `Фото готово · оригинал ${kb(original.size)}` : `Фото готово: ${width}×${height}, ${kb(blob.size)}`);
-    } catch (e) {
-      notify((e && e.message) || 'Не удалось обработать фото', 'err');
-    } finally {
-      setUploading(false);
-    }
+    } catch (e) { notify((e && e.message) || 'Не удалось обработать фото', 'err'); }
+    finally { setUploading(false); }
   };
 
   const pickAnyFile = async (file) => {
@@ -633,31 +636,17 @@ export default function Home({ theme, setTheme }) {
     if (/^image\//i.test(file.type || '')) { await pickImage(file); return; }
     if (file.size > 25 * 1024 * 1024) { notify('Файл больше 25 МБ', 'err'); return; }
     const p = { file, name: file.name || 'file.bin', size: file.size, mime: file.type || 'application/octet-stream' };
-    fileAttachRef.current = p;
-    setFileAttach(p);
+    fileAttachRef.current = p; setFileAttach(p);
     notify(`Файл готов: ${p.name} · ${kb(p.size)}`);
   };
 
-  const uploadFile = (p, onProgress) => new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    xhr.open('POST', '/api/upload-file');
-    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
-    xhr.setRequestHeader('Authorization', `Bearer ${token()}`);
-    xhr.setRequestHeader('x-file-name', encodeURIComponent(p.name));
-    xhr.setRequestHeader('x-file-type', p.mime);
-    xhr.timeout = 180000;
-    xhr.upload.onprogress = (e) => { if (e.lengthComputable) onProgress(Math.round((e.loaded / e.total) * 100)); };
-    xhr.onload = () => {
-      let d = {};
-      try { d = JSON.parse(xhr.responseText || '{}'); } catch (e) {}
-      if (xhr.status >= 200 && xhr.status < 300 && d.url) return resolve(d);
-      if (xhr.status === 413) return reject(new Error('Сервер отклонил файл: больше 25 МБ'));
-      reject(new Error(d.error || `Ошибка загрузки (${xhr.status})`));
-    };
-    xhr.onerror = () => reject(new Error('Сеть оборвалась при загрузке файла'));
-    xhr.ontimeout = () => reject(new Error('Файл загружался слишком долго'));
-    xhr.send(p.file);
-  });
+  const onVoiceDone = (blob, duration) => {
+    if (voiceAttachRef.current?.preview) URL.revokeObjectURL(voiceAttachRef.current.preview);
+    const p = { blob, duration, preview: URL.createObjectURL(blob), size: blob.size };
+    voiceAttachRef.current = p; setVoiceAttach(p);
+    setRecording(false);
+    notify(`Голосовое готово · ${durOf(duration)}`);
+  };
 
   const openCamera = async () => {
     if (!Capacitor.isNativePlatform()) { camRef.current?.click(); return; }
@@ -667,8 +656,7 @@ export default function Home({ theme, setTheme }) {
       const bin = atob(r.base64);
       const bytes = new Uint8Array(bin.length);
       for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-      const file = new File([bytes], `camera-${Date.now()}.jpg`, { type: r.mime || 'image/jpeg' });
-      await pickImage(file);
+      await pickImage(new File([bytes], `camera-${Date.now()}.jpg`, { type: r.mime || 'image/jpeg' }));
     } catch (e) {
       const msg = String((e && e.message) || e || '');
       if (/cancel/i.test(msg)) return;
@@ -685,56 +673,67 @@ export default function Home({ theme, setTheme }) {
     const body = text.trim();
     const attach = pendingRef.current;
     const fileAtt = fileAttachRef.current;
-    if ((!body && !attach && !fileAtt) || !socketRef.current || !connected) return;
+    const voiceAtt = voiceAttachRef.current;
+    if ((!body && !attach && !fileAtt && !voiceAtt) || !socketRef.current || !connected) return;
     const clientId = `c${Date.now()}${Math.random().toString(16).slice(2, 8)}`;
     let imageUrl = null, imageFullUrl = null, fileUrl = null, fileName = null, fileSize = null, fileMime = null;
+    let audioUrl = null, audioDuration = null;
+
     const hasOrig = !!(attach && attach.original);
-    const steps = (attach ? (hasOrig ? 2 : 1) : 0) + (fileAtt ? 1 : 0);
+    const steps = (attach ? (hasOrig ? 2 : 1) : 0) + (fileAtt ? 1 : 0) + (voiceAtt ? 1 : 0);
     let step = 0;
     const prog = (p) => setUploadPct(Math.round(((step + p / 100) / Math.max(1, steps)) * 100));
 
-    if (attach || fileAtt) { setUploading(true); setUploadPct(0); }
+    if (steps) { setUploading(true); setUploadPct(0); }
     try {
       if (attach) {
-        const d1 = await uploadBlob(attach.blob, prog);
-        imageUrl = d1.url;
-        step++;
+        const d1 = await xhrUpload({ path: '/api/upload', blob: attach.blob, onProgress: prog });
+        imageUrl = d1.url; step++;
         if (hasOrig) {
-          try { const d2 = await uploadBlob(attach.original, prog); imageFullUrl = d2.url; } catch (e) { imageFullUrl = null; }
+          try { const d2 = await xhrUpload({ path: '/api/upload', blob: attach.original, onProgress: prog }); imageFullUrl = d2.url; }
+          catch (e) { imageFullUrl = null; }
           step++;
         }
       }
       if (fileAtt) {
-        const d3 = await uploadFile(fileAtt, prog);
-        fileUrl = d3.url; fileName = d3.name; fileSize = d3.size; fileMime = d3.mime;
-        step++;
+        const d3 = await xhrUpload({
+          path: '/api/upload-file', blob: fileAtt.file, onProgress: prog,
+          headers: { 'x-file-name': encodeURIComponent(fileAtt.name), 'x-file-type': fileAtt.mime },
+        });
+        fileUrl = d3.url; fileName = d3.name; fileSize = d3.size; fileMime = d3.mime; step++;
+      }
+      if (voiceAtt) {
+        const d4 = await xhrUpload({
+          path: '/api/upload-voice', blob: voiceAtt.blob, onProgress: prog,
+          headers: { 'x-audio-duration': String(voiceAtt.duration) },
+        });
+        audioUrl = d4.url; audioDuration = d4.duration; step++;
       }
     } catch (e) {
-      setUploading(false);
-      setUploadPct(0);
+      setUploading(false); setUploadPct(0);
       notify((e && e.message) || 'Не удалось загрузить вложение', 'err');
       return;
     }
-    setUploading(false);
-    setUploadPct(0);
+    setUploading(false); setUploadPct(0);
 
+    const fallback = imageUrl ? '📷 Фото' : audioUrl ? '🎤 Голосовое сообщение' : `📎 ${fileName}`;
     setMessages((p) => [...p, {
       id: clientId, clientId, roomId: currentRoom, userId: user.id, username: user.username,
-      text: body || (imageUrl ? '📷 Фото' : `📎 ${fileName}`),
-      imageUrl, imageFullUrl, fileUrl, fileName, fileSize, fileMime,
-      deleted: 0, editedAt: null, createdAt: new Date().toISOString(), pending: true,
+      text: body || fallback, imageUrl, imageFullUrl, fileUrl, fileName, fileSize, fileMime,
+      audioUrl, audioDuration, pinned: 0, deleted: 0, editedAt: null,
+      createdAt: new Date().toISOString(), pending: true,
     }]);
     socketRef.current.emit('sendMessage', {
-      roomId: currentRoom, text: body, imageUrl, imageFullUrl, fileUrl, fileName, fileSize, fileMime, clientId,
+      roomId: currentRoom, text: body, imageUrl, imageFullUrl,
+      fileUrl, fileName, fileSize, fileMime, audioUrl, audioDuration, clientId,
     });
     socketRef.current.emit('stopTyping', { roomId: currentRoom });
-    setText('');
-    clearPending();
+    setText(''); clearPending();
     if (taRef.current) taRef.current.style.height = 'auto';
     if (soundRef.current) blip('out', volRef.current);
     setTimeout(() => {
       setMessages((p) => p.map((m) => (m.clientId === clientId && m.pending ? { ...m, failed: true, pending: false } : m)));
-    }, 25000);
+    }, 30000);
   };
 
   const onType = (e) => {
@@ -750,12 +749,21 @@ export default function Home({ theme, setTheme }) {
   };
 
   const removeMessage = (m) => {
-    setMessages((p) => p.map((x) => (x.id === m.id ? { ...x, deleted: 1, text: '', imageUrl: null, imageFullUrl: null } : x)));
+    setMessages((p) => p.map((x) => (x.id === m.id ? {
+      ...x, deleted: 1, text: '', imageUrl: null, imageFullUrl: null,
+      fileUrl: null, fileName: null, audioUrl: null, pinned: 0,
+    } : x)));
+    setPinned((p) => p.filter((x) => x.id !== m.id));
     socketRef.current?.emit('deleteMessage', { id: m.id });
     notify('Сообщение удалено', null, () => {
       socketRef.current?.emit('restoreMessage', { id: m.id });
       setToast(null);
     });
+  };
+
+  const togglePin = (m) => {
+    if (!canPin) { notify('Закреплять в комнатах может только администратор', 'err'); return; }
+    socketRef.current?.emit('pinMessage', { id: m.id, pinned: !m.pinned });
   };
 
   const saveEdit = () => {
@@ -769,41 +777,36 @@ export default function Home({ theme, setTheme }) {
   const exportChat = () => {
     const lines = messages.map((m) => {
       const stamp = new Date(m.createdAt).toLocaleString('ru-RU');
-      const src = m.imageFullUrl || m.imageUrl;
+      const src = m.imageFullUrl || m.imageUrl || m.fileUrl || m.audioUrl;
       const body = m.deleted ? '[удалено]' : [m.text, src ? `${window.location.origin}${src}` : ''].filter(Boolean).join(' ');
       return `[${stamp}] ${m.username}: ${body}`;
     });
-    const head = `Chat T2020 — ${active?.type === 'dm' ? '' : '#'}${title}\nЭкспорт: ${new Date().toLocaleString('ru-RU')}\n\n`;
+    const head = `Chat T2020 — ${isDmRoom ? '' : '#'}${title}\nЭкспорт: ${new Date().toLocaleString('ru-RU')}\n\n`;
     const blob = new Blob([head + lines.join('\n')], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
-    a.href = url;
-    a.download = `chat-${currentRoom}-${new Date().toISOString().slice(0, 10)}.txt`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
+    a.href = url; a.download = `chat-${currentRoom}-${new Date().toISOString().slice(0, 10)}.txt`;
+    document.body.appendChild(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1500);
     notify('Переписка сохранена в файл');
   };
 
   const resetSettings = () => {
-    setTheme('dark');
-    setSound(DEFAULTS.sound);
-    setVolume(DEFAULTS.volume);
-    setTextSize(DEFAULTS.textSize);
-    setCompact(DEFAULTS.compact);
-    setPreviews(DEFAULTS.previews);
+    setTheme('dark'); setSound(DEFAULTS.sound); setVolume(DEFAULTS.volume);
+    setTextSize(DEFAULTS.textSize); setCompact(DEFAULTS.compact); setPreviews(DEFAULTS.previews);
   };
 
   if (loading || !user) return <div className="t2-center"><div className="t2-spin" /></div>;
 
   const deleteReady = !!deleteTarget && deleteWord.trim() === deleteTarget.roomId && !deleting;
+  const hasAttach = !!(pending || fileAttach || voiceAttach);
+  const canSend = connected && !uploading && !recording && (!!text.trim() || hasAttach);
 
   return (
     <div className="t2-app"
       onDragOver={(e) => { e.preventDefault(); if (e.dataTransfer?.types?.includes('Files')) setDragging(true); }}
       onDragLeave={(e) => { if (e.currentTarget === e.target) setDragging(false); }}
-      onDrop={(e) => { e.preventDefault(); setDragging(false); pickImage(e.dataTransfer.files?.[0]); }}>
+      onDrop={(e) => { e.preventDefault(); setDragging(false); pickAnyFile(e.dataTransfer.files?.[0]); }}>
       <Head>
         <title>{totalUnread ? `(${totalUnread}) ` : ''}Chat T2020</title>
         <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
@@ -822,7 +825,7 @@ export default function Home({ theme, setTheme }) {
         <div className="t2-bar-title">
           <Avatar name={title} size="sm" live={peerOnline} />
           <div className="t2-bar-text">
-            <h1>{active?.type === 'dm' ? '' : '# '}{title}</h1>
+            <h1>{isDmRoom ? '' : '# '}{title}</h1>
             <div className="t2-bar-sub">{subtitle}</div>
           </div>
         </div>
@@ -917,13 +920,20 @@ export default function Home({ theme, setTheme }) {
         </aside>
 
         <main className="t2-chat">
+          <PinnedBar
+            items={pinned}
+            canUnpin={canPin}
+            onJump={(m) => jumpTo(m.roomId, m.id)}
+            onUnpin={(m) => togglePin({ ...m, pinned: 1 })}
+          />
+
           <div className="t2-msgs t2-scroll">
             {loadingMsgs ? <><div className="t2-skel" /><div className="t2-skel" /><div className="t2-skel" /></> : null}
             {!loadingMsgs && messages.length === 0 ? (
               <div className="t2-welcome">
                 <div>
                   <h2>Начните разговор</h2>
-                  <p>Отправьте сообщение, фото из галереи или снимок с камеры — ссылка автоматически превратится в карточку с заголовком и картинкой.</p>
+                  <p>Текст, фото, любой файл или голосовое — зажмите 🎤, чтобы записать. Ссылки превращаются в карточки.</p>
                 </div>
               </div>
             ) : null}
@@ -932,13 +942,16 @@ export default function Home({ theme, setTheme }) {
               const prev = messages[i - 1];
               const newDay = !prev || dayOf(prev.createdAt) !== dayOf(m.createdAt);
               const link = previews && !m.deleted && URL_RE.exec(m.text || '');
+              const seen = isDmRoom && Number(m.id) > 0 && Number(m.id) <= peerReadId;
+              const skipText = m.text === '📷 Фото' || m.text === '🎤 Голосовое сообщение' || (m.fileUrl && m.text === `📎 ${m.fileName}`);
               return (
                 <div key={m.id}>
                   {newDay ? <div className="t2-day">{dayOf(m.createdAt)}</div> : null}
-                  <div id={`msg-${m.id}`} className={`t2-row${own ? ' own' : ''}${highlight === m.id ? ' hl' : ''}`}>
+                  <div id={`msg-${m.id}`} className={`t2-row${own ? ' own' : ''}${highlight === m.id ? ' hl' : ''}${m.pinned ? ' pinned' : ''}`}>
                     {!own ? <Avatar name={m.username} size="sm" /> : null}
                     <div className="t2-bubble">
                       {!own ? <div className="t2-author">{m.username}</div> : null}
+                      {m.pinned && !m.deleted ? <div className="t2-pinmark">📌 закреплено</div> : null}
                       {m.deleted ? <div className="t2-deleted">Сообщение удалено</div> : editing === m.id ? (
                         <div className="t2-edit">
                           <textarea value={editText} onChange={(e) => setEditText(e.target.value)} autoFocus />
@@ -950,22 +963,35 @@ export default function Home({ theme, setTheme }) {
                       ) : (
                         <>
                           {m.imageUrl ? <ChatImage src={m.imageUrl} onOpen={() => setLightbox(m.imageFullUrl || m.imageUrl)} /> : null}
-                          {m.fileUrl ? <FileCard url={m.fileUrl} name={m.fileName} size={m.fileSize} mime={m.fileMime} /> : null}                            
-                          {m.text && m.text !== '📷 Фото' && !(m.fileUrl && m.text === `📎 ${m.fileName}`) ? <RichText text={m.text} /> : (m.imageUrl ? <div className="t2-text">📷 Фото</div> : null)}
+                          {m.audioUrl ? <VoicePlayer src={m.audioUrl} duration={m.audioDuration} mine={own} /> : null}
+                          {m.fileUrl ? <FileCard url={m.fileUrl} name={m.fileName} size={m.fileSize} mime={m.fileMime} notify={notify} /> : null}
+                          {m.text && !skipText ? <RichText text={m.text} /> : null}
                           {link ? <LinkCard url={link[0]} /> : null}
                         </>
                       )}
                       <div className="t2-meta">
                         {m.editedAt && !m.deleted ? <span>изменено</span> : null}
                         <span>{timeOf(m.createdAt)}</span>
-                        {own ? <span>{m.failed ? '⚠️' : m.pending ? '🕓' : '✓✓'}</span> : null}
+                        {own ? (
+                          <span className={`t2-ticks${seen ? ' seen' : ''}`}
+                            title={m.failed ? 'Не отправлено' : m.pending ? 'Отправляется' : seen ? 'Прочитано' : 'Доставлено'}>
+                            {m.failed ? '⚠️' : m.pending ? '🕓' : isDmRoom ? (seen ? '✓✓' : '✓') : '✓✓'}
+                          </span>
+                        ) : null}
                       </div>
                     </div>
-                    {own && !m.deleted && !m.pending ? (
+                    {!m.deleted && !m.pending ? (
                       <div className="t2-actions">
-                        <button className="t2-act" title="Изменить" onClick={() => { setEditing(m.id); setEditText(m.text === '📷 Фото' ? '' : m.text); }}>✏️</button>
-                        <button className="t2-act" title="Копировать" onClick={() => { navigator.clipboard?.writeText(m.text || ''); notify('Скопировано'); }}>⧉</button>
-                        <button className="t2-act danger" title="Удалить" onClick={() => removeMessage(m)}>🗑</button>
+                        {canPin ? (
+                          <button className={`t2-act${m.pinned ? ' on' : ''}`} title={m.pinned ? 'Открепить' : 'Закрепить'} onClick={() => togglePin(m)}>📌</button>
+                        ) : null}
+                        {own ? (
+                          <>
+                            <button className="t2-act" title="Изменить" onClick={() => { setEditing(m.id); setEditText(skipText ? '' : m.text); }}>✏️</button>
+                            <button className="t2-act" title="Копировать" onClick={() => { navigator.clipboard?.writeText(m.text || ''); notify('Скопировано'); }}>⧉</button>
+                            <button className="t2-act danger" title="Удалить" onClick={() => removeMessage(m)}>🗑</button>
+                          </>
+                        ) : null}
                       </div>
                     ) : null}
                   </div>
@@ -990,7 +1016,7 @@ export default function Home({ theme, setTheme }) {
                   {pending.origSize ? ` · оригинал ${kb(pending.origSize)}` : ''}
                   {uploading && uploadPct > 0 ? ` · ${uploadPct}%` : ' · готово'}
                 </span>
-                <button className="t2-btn ghost" onClick={clearPending} disabled={uploading}>Убрать</button>
+                <button className="t2-btn ghost" onClick={() => { if (pendingRef.current?.preview) URL.revokeObjectURL(pendingRef.current.preview); pendingRef.current = null; setPending(null); }} disabled={uploading}>Убрать</button>
               </div>
             ) : null}
             {fileAttach ? (
@@ -999,64 +1025,89 @@ export default function Home({ theme, setTheme }) {
                 <span>{fileAttach.name} · {kb(fileAttach.size)}{uploading && uploadPct > 0 ? ` · ${uploadPct}%` : ' · готово'}</span>
                 <button className="t2-btn ghost" onClick={() => { fileAttachRef.current = null; setFileAttach(null); }} disabled={uploading}>Убрать</button>
               </div>
-            ) : null}            
-            {uploading && uploadPct > 0 ? (
-              <div className="t2-progress"><i style={{ width: `${uploadPct}%` }} /></div>
             ) : null}
-            <div className="t2-inputrow">
-              <button className="t2-iconbtn" title="Прикрепить файл или фото" onClick={() => anyRef.current?.click()} disabled={uploading}>➕</button>
-              <button className="t2-iconbtn" title="Снять камерой" onClick={openCamera} disabled={uploading}>📷</button>
-              <textarea ref={taRef} className="t2-textarea t2-scroll" rows={1} value={text} onChange={onType}
-                onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } }}
-                onPaste={(e) => { const f = [...(e.clipboardData?.files || [])].find((x) => /^image\//.test(x.type)); if (f) { e.preventDefault(); pickImage(f); } }}
-                placeholder={connected ? `Сообщение в ${active?.type === 'dm' ? title : '#' + currentRoom}…` : 'Подключение…'} />
-              <button className="t2-send" onClick={send} disabled={!connected || uploading || (!text.trim() && !pending && !fileAttach)} title="Отправить">
-                {uploading ? '…' : '➤'}
-              </button>
-            </div>
+            {voiceAttach ? (
+              <div className="t2-attach">
+                <span className="t2-attach-ico" aria-hidden="true">🎤</span>
+                <span>Голосовое · {durOf(voiceAttach.duration)} · {kb(voiceAttach.size)}{uploading && uploadPct > 0 ? ` · ${uploadPct}%` : ' · готово'}</span>
+                <audio src={voiceAttach.preview} controls className="t2-attach-audio" />
+                <button className="t2-btn ghost" onClick={() => { if (voiceAttachRef.current?.preview) URL.revokeObjectURL(voiceAttachRef.current.preview); voiceAttachRef.current = null; setVoiceAttach(null); }} disabled={uploading}>Убрать</button>
+              </div>
+            ) : null}
+            {uploading && uploadPct > 0 ? <div className="t2-progress"><i style={{ width: `${uploadPct}%` }} /></div> : null}
+
+            {recording ? (
+              <VoiceRecorder onDone={onVoiceDone} onCancel={() => setRecording(false)} notify={notify} />
+            ) : (
+              <div className="t2-inputrow">
+                <button className="t2-iconbtn" title="Прикрепить файл или фото" onClick={() => anyRef.current?.click()} disabled={uploading}>➕</button>
+                <button className="t2-iconbtn" title="Снять камерой" onClick={openCamera} disabled={uploading}>📷</button>
+                <textarea ref={taRef} className="t2-textarea t2-scroll" rows={1} value={text} onChange={onType}
+                  onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } }}
+                  onPaste={(e) => { const f = [...(e.clipboardData?.files || [])].find((x) => /^image\//.test(x.type)); if (f) { e.preventDefault(); pickImage(f); } }}
+                  placeholder={connected ? `Сообщение в ${isDmRoom ? title : '#' + currentRoom}…` : 'Подключение…'} />
+                {!text.trim() && !hasAttach ? (
+                  <button className="t2-mic" onClick={() => setRecording(true)} disabled={!connected || uploading} title="Записать голосовое">🎤</button>
+                ) : (
+                  <button className="t2-send" onClick={send} disabled={!canSend} title="Отправить">{uploading ? '…' : '➤'}</button>
+                )}
+              </div>
+            )}
             <input ref={fileRef} className="t2-file" type="file" accept="image/*"
               onChange={(e) => { const f = e.target.files && e.target.files[0]; e.target.value = ''; pickImage(f); }} />
             <input ref={camRef} className="t2-file" type="file" accept="image/*" capture="environment"
               onChange={(e) => { const f = e.target.files && e.target.files[0]; e.target.value = ''; pickImage(f); }} />
             <input ref={anyRef} className="t2-file" type="file"
-              onChange={(e) => { const f = e.target.files && e.target.files[0]; e.target.value = ''; pickAnyFile(f); }} />              
+              onChange={(e) => { const f = e.target.files && e.target.files[0]; e.target.value = ''; pickAnyFile(f); }} />
           </div>
         </main>
       </div>
 
       {drawer ? (
         <div className="t2-drawer">
-          <header><h3>{active?.type === 'dm' ? 'Диалог' : 'Комната'}</h3>
+          <header><h3>{isDmRoom ? 'Диалог' : 'Комната'}</h3>
             <button className="t2-iconbtn" onClick={() => setDrawer(false)}>✕</button></header>
           <div className="t2-scroll">
             <div className="t2-drawer-hero">
               <Avatar name={title} live={peerOnline} />
               <div><div className="t2-drawer-name">{title}</div>
-                <div className="t2-drawer-note">{active?.type === 'dm' ? (peerOnline ? 'в сети' : 'не в сети') : 'общая комната'}</div></div>
+                <div className="t2-drawer-note">{isDmRoom ? (peerOnline ? 'в сети' : 'не в сети') : 'общая комната'}</div></div>
             </div>
             <div className="t2-kv"><b>Сообщений загружено</b><span>{messages.length}</span></div>
-            <div className="t2-kv"><b>Медиа</b><span>{media.length}</span></div>
-            <div className="t2-kv"><b>В сети сейчас</b><span>{online.length}</span></div>
+            <div className="t2-kv"><b>Фото / файлы / голосовые</b><span>{media.length} / {files.length} / {voices.length}</span></div>
+            <div className="t2-kv"><b>Закреплено</b><span>{pinned.length}</span></div>
+            {isDmRoom ? <div className="t2-kv"><b>Прочитано собеседником до</b><span>#{peerReadId || '—'}</span></div> : null}
+
             <div className="t2-section">Фотографии</div>
             {media.length ? <div className="t2-media">{media.map((m) => (
               <img key={m.id} src={m.imageUrl} alt="" onClick={() => setLightbox(m.imageFullUrl || m.imageUrl)}
                 onError={(e) => { e.currentTarget.style.opacity = '.25'; }} />))}</div>
-              : <div className="t2-empty">Пока нет фото в этом чате.</div>}
+              : <div className="t2-empty">Пока нет фото.</div>}
+
+            {files.length ? (
+              <>
+                <div className="t2-section">Файлы</div>
+                {files.map((m) => <FileCard key={m.id} url={m.fileUrl} name={m.fileName} size={m.fileSize} mime={m.fileMime} notify={notify} />)}
+              </>
+            ) : null}
+
+            {voices.length ? (
+              <>
+                <div className="t2-section">Голосовые</div>
+                {voices.map((m) => <VoicePlayer key={m.id} src={m.audioUrl} duration={m.audioDuration} />)}
+              </>
+            ) : null}
+
             <div className="t2-section">Переписка</div>
             <button className="t2-btn ghost" onClick={exportChat}>⬇ Сохранить в файл</button>
 
             {isAdmin && active?.type === 'room' ? (
               <>
                 <div className="t2-section">Администрирование</div>
-                <button className="t2-btn ghost"
-                  style={{ color: 'var(--rose)', borderColor: 'rgba(251,113,133,.45)' }}
-                  onClick={askDeleteRoom}>
+                <button className="t2-btn ghost" style={{ color: 'var(--rose)', borderColor: 'rgba(251,113,133,.45)' }} onClick={askDeleteRoom}>
                   🗑 Удалить комнату
                 </button>
-                <p className="t2-note">
-                  Удаление необратимо: стираются все сообщения комнаты, счётчики прочтений и участники.
-                  Кнопка видна только администратору {ADMIN_EMAIL}.
-                </p>
+                <p className="t2-note">Удаление необратимо: стираются сообщения, счётчики прочтений и участники.</p>
               </>
             ) : null}
           </div>
@@ -1068,58 +1119,32 @@ export default function Home({ theme, setTheme }) {
           <div className="t2-card">
             <header>
               <h3 style={{ color: 'var(--rose)' }}>Удалить комнату</h3>
-              <button className="t2-iconbtn" onClick={closeDelete} disabled={deleting} title="Закрыть">✕</button>
+              <button className="t2-iconbtn" onClick={closeDelete} disabled={deleting}>✕</button>
             </header>
             <div className="t2-card-pad">
-              <div style={{
-                display: 'flex', gap: 12, alignItems: 'center', padding: 12, borderRadius: 15,
-                background: 'rgba(251,113,133,.10)', border: '1px solid rgba(251,113,133,.45)', marginBottom: 14,
-              }}>
-                <div style={{
-                  width: 44, height: 44, flex: '0 0 auto', borderRadius: 14, display: 'grid', placeItems: 'center',
-                  fontSize: 20, color: '#fff', background: 'linear-gradient(135deg,var(--rose),var(--magenta))',
-                  boxShadow: '0 8px 22px rgba(251,113,133,.35)',
-                }}>🗑</div>
+              <div className="t2-danger-box">
+                <div className="t2-danger-ico">🗑</div>
                 <div style={{ minWidth: 0 }}>
-                  <div style={{ fontWeight: 800, fontSize: 15.5, overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                    #{deleteTarget.roomId}
-                  </div>
+                  <div style={{ fontWeight: 800, fontSize: 15.5, overflow: 'hidden', textOverflow: 'ellipsis' }}>#{deleteTarget.roomId}</div>
                   <div style={{ fontSize: 12, color: 'var(--ink2)', marginTop: 2 }}>
                     загружено {deleteTarget.messages} сообщений · {deleteTarget.media} фото
                   </div>
                 </div>
               </div>
-
-              <p className="t2-note" style={{ color: 'var(--rose)' }}>
-                Действие необратимо — восстановление невозможно. Комната исчезнет у всех участников сразу.
-              </p>
+              <p className="t2-note" style={{ color: 'var(--rose)' }}>Действие необратимо. Комната исчезнет у всех участников сразу.</p>
               <p className="t2-note">Для подтверждения введите имя комнаты:</p>
               <div className="t2-field">
                 <span>#</span>
-                <input
-                  autoFocus
-                  value={deleteWord}
-                  onChange={(e) => setDeleteWord(e.target.value)}
+                <input autoFocus value={deleteWord} onChange={(e) => setDeleteWord(e.target.value)}
                   onKeyDown={(e) => { if (e.key === 'Enter' && deleteReady) deleteRoom(); }}
-                  placeholder={deleteTarget.roomId}
-                  disabled={deleting}
-                  autoComplete="off"
-                  spellCheck={false}
-                />
+                  placeholder={deleteTarget.roomId} disabled={deleting} autoComplete="off" spellCheck={false} />
                 {deleteReady ? <span style={{ color: 'var(--grass)' }}>✓</span> : null}
               </div>
             </div>
             <footer>
               <button className="t2-btn" onClick={closeDelete} disabled={deleting}>Отмена</button>
-              <button
-                className="t2-btn"
-                onClick={deleteRoom}
-                disabled={!deleteReady}
-                style={deleteReady ? {
-                  color: '#fff', borderColor: 'transparent',
-                  background: 'linear-gradient(135deg,var(--rose),var(--magenta))',
-                  boxShadow: '0 10px 26px rgba(251,113,133,.35)',
-                } : undefined}>
+              <button className="t2-btn" onClick={deleteRoom} disabled={!deleteReady}
+                style={deleteReady ? { color: '#fff', borderColor: 'transparent', background: 'linear-gradient(135deg,var(--rose),var(--magenta))' } : undefined}>
                 {deleting ? 'Удаляем…' : 'Удалить навсегда'}
               </button>
             </footer>
@@ -1177,7 +1202,7 @@ export default function Home({ theme, setTheme }) {
         </div>
       ) : null}
 
-      {dragging ? <div className="t2-drop">Отпустите фото, чтобы прикрепить</div> : null}
+      {dragging ? <div className="t2-drop">Отпустите файл, чтобы прикрепить</div> : null}
     </div>
   );
 }

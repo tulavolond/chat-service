@@ -531,6 +531,232 @@ public class ChatServicePlugin extends Plugin {
         }
     }
 
+    private static android.media.MediaRecorder voiceRecorder = null;
+    private static File voiceFile = null;
+    private static long voiceStarted = 0;
+
+    private static void releaseVoice() {
+        if (voiceRecorder != null) {
+            try { voiceRecorder.release(); } catch (Exception ignored) {}
+            voiceRecorder = null;
+        }
+    }
+
+    @PluginMethod
+    public void startVoice(PluginCall call) {
+        Activity a = getActivity();
+        if (a == null) { call.reject("Приложение не активно"); return; }
+        if (getContext().checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            a.runOnUiThread(() -> a.requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 1003));
+            call.reject("need_permission");
+            return;
+        }
+        if (voiceRecorder != null) { call.reject("Запись уже идёт"); return; }
+        try {
+            File dir = new File(getContext().getCacheDir(), "voice");
+            if (!dir.exists()) dir.mkdirs();
+            voiceFile = new File(dir, "voice.m4a");
+            if (voiceFile.exists()) voiceFile.delete();
+            android.media.MediaRecorder r = new android.media.MediaRecorder();
+            r.setAudioSource(android.media.MediaRecorder.AudioSource.MIC);
+            r.setOutputFormat(android.media.MediaRecorder.OutputFormat.MPEG_4);
+            r.setAudioEncoder(android.media.MediaRecorder.AudioEncoder.AAC);
+            r.setAudioEncodingBitRate(64000);
+            r.setAudioSamplingRate(44100);
+            r.setOutputFile(voiceFile.getAbsolutePath());
+            r.prepare();
+            r.start();
+            voiceRecorder = r;
+            voiceStarted = System.currentTimeMillis();
+            call.resolve();
+        } catch (Exception e) {
+            releaseVoice();
+            call.reject("Не удалось начать запись: " + e.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void voiceLevel(PluginCall call) {
+        JSObject r = new JSObject();
+        double level = 0;
+        try {
+            if (voiceRecorder != null) level = Math.min(1.0, voiceRecorder.getMaxAmplitude() / 20000.0);
+        } catch (Exception ignored) {}
+        r.put("level", level);
+        call.resolve(r);
+    }
+
+    @PluginMethod
+    public void stopVoice(PluginCall call) {
+        if (voiceRecorder == null) { call.reject("Запись не идёт"); return; }
+        long ms = System.currentTimeMillis() - voiceStarted;
+        File f = voiceFile;
+        try { voiceRecorder.stop(); } catch (Exception e) {
+            releaseVoice();
+            if (f != null && f.exists()) f.delete();
+            call.reject("too_short");
+            return;
+        }
+        releaseVoice();
+        try {
+            if (ms < 700 || f == null || !f.exists() || f.length() < 512) {
+                if (f != null && f.exists()) f.delete();
+                call.reject("too_short");
+                return;
+            }
+            byte[] data = new byte[(int) f.length()];
+            java.io.FileInputStream fis = new java.io.FileInputStream(f);
+            int off = 0, n;
+            while (off < data.length && (n = fis.read(data, off, data.length - off)) > 0) off += n;
+            fis.close();
+            f.delete();
+            JSObject r = new JSObject();
+            r.put("base64", Base64.encodeToString(data, Base64.NO_WRAP));
+            r.put("mime", "audio/mp4");
+            r.put("duration", Math.max(1, Math.round(ms / 1000f)));
+            r.put("bytes", data.length);
+            call.resolve(r);
+        } catch (Exception e) {
+            call.reject("Не удалось прочитать запись: " + e.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void cancelVoice(PluginCall call) {
+        try { if (voiceRecorder != null) voiceRecorder.stop(); } catch (Exception ignored) {}
+        releaseVoice();
+        if (voiceFile != null && voiceFile.exists()) voiceFile.delete();
+        voiceFile = null;
+        call.resolve();
+    }
+
+    private byte[] fetchUrl(String url, long limit) throws Exception {
+        java.net.HttpURLConnection c = null;
+        try {
+            c = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+            c.setConnectTimeout(15000);
+            c.setReadTimeout(120000);
+            c.setInstanceFollowRedirects(true);
+            c.setRequestProperty("User-Agent", "ChatT2020");
+            int code = c.getResponseCode();
+            if (code != 200) throw new Exception("Сервер ответил " + code);
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            java.io.InputStream in = c.getInputStream();
+            byte[] buf = new byte[16384];
+            int r;
+            long total = 0;
+            while ((r = in.read(buf)) != -1) {
+                bos.write(buf, 0, r);
+                total += r;
+                if (total > limit) throw new Exception("файл слишком большой");
+            }
+            in.close();
+            return bos.toByteArray();
+        } finally { if (c != null) c.disconnect(); }
+    }
+
+    private static String safeName(String n) {
+        String s = (n == null ? "file.bin" : n).replaceAll("[\\\\/:*?\"<>|\\u0000-\\u001f]", "_");
+        if (s.length() > 120) s = s.substring(s.length() - 120);
+        return s.isEmpty() ? "file.bin" : s;
+    }
+
+    @PluginMethod
+    public void saveFile(PluginCall call) {
+        String url = call.getString("url");
+        if (url == null || url.isEmpty()) { call.reject("url is required"); return; }
+        String name = safeName(call.getString("name", "file.bin"));
+        String mime = call.getString("mime", "application/octet-stream");
+        if (mime == null || mime.isEmpty()) mime = "application/octet-stream";
+
+        if (Build.VERSION.SDK_INT < 29 && getContext().checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                != PackageManager.PERMISSION_GRANTED) {
+            Activity a = getActivity();
+            if (a != null) a.runOnUiThread(() -> a.requestPermissions(
+                    new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, 1004));
+            call.reject("Разрешите доступ к памяти и нажмите «Скачать» ещё раз");
+            return;
+        }
+
+        Context app = getContext().getApplicationContext();
+        String fName = name, fMime = mime;
+        Executors.newSingleThreadExecutor().execute(() -> {
+            try {
+                byte[] data = fetchUrl(url, 100L * 1024 * 1024);
+                String saved;
+                if (Build.VERSION.SDK_INT >= 29) {
+                    android.content.ContentValues v = new android.content.ContentValues();
+                    v.put(MediaStore.Downloads.DISPLAY_NAME, fName);
+                    v.put(MediaStore.Downloads.MIME_TYPE, fMime);
+                    v.put(MediaStore.Downloads.RELATIVE_PATH, android.os.Environment.DIRECTORY_DOWNLOADS + "/Chat T2020");
+                    v.put(MediaStore.Downloads.IS_PENDING, 1);
+                    Uri item = app.getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+                    if (item == null) throw new Exception("хранилище отклонило запись");
+                    java.io.OutputStream os = app.getContentResolver().openOutputStream(item);
+                    os.write(data); os.flush(); os.close();
+                    v.clear();
+                    v.put(MediaStore.Downloads.IS_PENDING, 0);
+                    app.getContentResolver().update(item, v, null, null);
+                    saved = "Download/Chat T2020/" + fName;
+                } else {
+                    File dir = new File(android.os.Environment.getExternalStoragePublicDirectory(
+                            android.os.Environment.DIRECTORY_DOWNLOADS), "Chat T2020");
+                    if (!dir.exists()) dir.mkdirs();
+                    File f = new File(dir, fName);
+                    java.io.FileOutputStream fos = new java.io.FileOutputStream(f);
+                    fos.write(data); fos.flush(); fos.close();
+                    android.media.MediaScannerConnection.scanFile(app, new String[]{f.getAbsolutePath()}, new String[]{fMime}, null);
+                    saved = f.getAbsolutePath();
+                }
+                JSObject r = new JSObject();
+                r.put("saved", true);
+                r.put("path", saved);
+                r.put("bytes", data.length);
+                call.resolve(r);
+            } catch (Exception e) {
+                call.reject("Не удалось сохранить: " + e.getMessage());
+            }
+        });
+    }
+
+    @PluginMethod
+    public void installApk(PluginCall call) {
+        String url = call.getString("url");
+        if (url == null || url.isEmpty()) { call.reject("url is required"); return; }
+        String name = safeName(call.getString("name", "app.apk"));
+        if (!name.toLowerCase().endsWith(".apk")) name = name + ".apk";
+        Context ctx = getContext();
+        if (!AppUpdateManager.canInstall(ctx)) {
+            try { AppUpdateManager.openInstallSettings(ctx); } catch (Exception ignored) {}
+            call.reject("need_permission");
+            return;
+        }
+        Context app = ctx.getApplicationContext();
+        String fName = name;
+        Executors.newSingleThreadExecutor().execute(() -> {
+            try {
+                byte[] data = fetchUrl(url, 200L * 1024 * 1024);
+                if (data.length < 1024 || data[0] != 'P' || data[1] != 'K') throw new Exception("это не APK-файл");
+                File out = new File(app.getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS), "install-" + fName);
+                java.io.FileOutputStream fos = new java.io.FileOutputStream(out);
+                fos.write(data); fos.flush(); fos.close();
+                Uri uri = AppUpdateManager.uriFor(app, out);
+                Intent i = new Intent(Intent.ACTION_VIEW);
+                i.setDataAndType(uri, "application/vnd.android.package-archive");
+                i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                Activity a = getActivity();
+                if (a != null) a.runOnUiThread(() -> { try { a.startActivity(i); } catch (Exception ignored) {} });
+                else app.startActivity(i);
+                JSObject r = new JSObject();
+                r.put("started", true);
+                r.put("bytes", data.length);
+                call.resolve(r);
+            } catch (Exception e) {
+                call.reject("Не удалось установить: " + e.getMessage());
+            }
+        });
+    }
+
     private SharedPreferences prefs() {
         return getContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
     }
