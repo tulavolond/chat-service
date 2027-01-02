@@ -67,7 +67,7 @@ export default async function handler(req, res) {
       return {
         roomId,
         type: dm ? 'dm' : 'room',
-        title: dm ? (peer ? peer.username : 'Диалог') : roomId,
+        title: dm ? (peer ? (peer.username === 'system' ? 'Оповещения' : peer.username) : 'Диалог') : roomId,
         peer: peer ? { id: Number(peer.id), username: peer.username } : null,
         peerReadId: peerRead ? Number(peerRead.lastReadId) : 0,
         unreadCount: uMap.get(roomId) || 0,
